@@ -29,9 +29,26 @@ return {
 
   {
     "nvim-telescope/telescope.nvim",
-    dependencies = { "nvim-lua/plenary.nvim" },
+    dependencies = { "nvim-lua/plenary.nvim", "nvim-telescope/telescope-ui-select.nvim" },
     cmd = "Telescope",
-    opts = {},
+    -- vim.ui.select (debug config picker, launch.json pickString inputs, LSP code actions)
+    -- uses a telescope dropdown. Telescope stays lazy: the first vim.ui.select call loads it
+    -- (which replaces vim.ui.select) and is re-dispatched to the telescope version.
+    init = function()
+      local select = vim.ui.select
+      vim.ui.select = function(...)
+        vim.ui.select = select
+        require("lazy").load({ plugins = { "telescope.nvim" } })
+        return vim.ui.select(...)
+      end
+    end,
+    opts = function()
+      return { extensions = { ["ui-select"] = { require("telescope.themes").get_dropdown() } } }
+    end,
+    config = function(_, opts)
+      require("telescope").setup(opts)
+      require("telescope").load_extension("ui-select")
+    end,
   },
 
   {

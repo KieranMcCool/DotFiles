@@ -15,6 +15,8 @@ return {
         auto_integrations = false,
         integrations = {
           cmp = true,
+          dap = true,
+          dap_ui = true,
           mason = true,
           nvimtree = true,
           telescope = { enabled = true },
