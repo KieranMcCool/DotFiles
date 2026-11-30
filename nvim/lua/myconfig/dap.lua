@@ -18,6 +18,7 @@
 --   <leader>dj / dk  stack frame down / up
 --   python buffers: <leader>dn / dN debug nearest test / test class, <leader>df current file
 --   (myconfig/dap_python.lua)
+--   .NET: <leader>nd debug launch profile, <leader>na attach, <leader>nT debug test (myconfig/dotnet.lua)
 -- F12 is deliberately unmapped (tmux nested toggle); go-to-definition is `gd`.
 --
 -- LAUNCH.JSON is the source of truth. nvim-dap reads ./.vscode/launch.json (relative to the
@@ -52,6 +53,9 @@
 --       { "mfussenegger/nvim-dap", dependencies = { "mfussenegger/nvim-dap-python" } },
 --       { "mfussenegger/nvim-dap-python", lazy = true, config = function() require("dap-python").setup(...) end },
 --     }
+--   A plugin that `require("dap")`s from its own setup and has its own load triggers may instead
+--   stay lazy on those (easy-dotnet: C# buffers / :Dotnet / <leader>n, see plugins/dotnet.lua).
+--   .NET (#10): <leader>n... keys, launch.json "coreclr" runs on dncdbg (myconfig/dotnet.lua).
 --   require("myconfig.dap").register({ adapters =, aliases =, configurations = }) does the same at
 --   runtime. Aliases resolve when a session starts (so order does not matter) and never replace an
 --   adapter that already exists under the alias name. Extra configuration sources (e.g. launch.json

@@ -5,5 +5,7 @@ return {
   langs = {
     "lua", "c_sharp", "typescript", "tsx", "javascript", "html", "sql", "python",
     "json", "yaml", "bash", "markdown", "markdown_inline", "vim", "vimdoc", "query",
+    -- easy-dotnet filetypes (#10): *.props/*.csproj xml, appsettings/launchSettings json5, razor
+    "xml", "json5", "razor",
   },
 }

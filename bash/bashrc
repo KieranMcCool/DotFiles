@@ -30,6 +30,14 @@ fi
 
 export PATH="$HOME/.local/bin:$PATH"
 
+# .NET global tools (dotnet tool install -g: EasyDotnet, roslyn-language-server, ...). Also read by
+# zsh, which sources this file.
+DotnetToolsPath="${DOTNET_CLI_HOME:-$HOME}/.dotnet/tools"
+if [ -d "$DotnetToolsPath" ] && [[ ":$PATH:" != *":$DotnetToolsPath:"* ]]; then
+    export PATH="$PATH:$DotnetToolsPath"
+fi
+unset DotnetToolsPath
+
 function gh {
     git clone "git@github.com:$1/$2.git"
 }

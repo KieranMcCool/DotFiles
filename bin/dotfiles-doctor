@@ -11,7 +11,7 @@
 #
 # Read-only guarantee: this never installs, writes, starts or enables anything (no sudo, no package
 # managers). The only commands it runs are `command -v`, `<tool> --version`/`tmux -V`, `docker info`,
-# `dotnet tool list -g`, `python -B -c 'import debugpy'`, `systemctl --user is-enabled|is-active`
+# `dotnet tool list -g`, `dncdbg --version`, `python -B -c 'import debugpy'`, `systemctl --user is-enabled|is-active`
 # and the read-only bin/dev-container-engine helper.
 #
 # To add a check: append a line to TOOLS, optionally define detect_<id> (with "-" mapped to "_"),
@@ -58,9 +58,10 @@ TOOLS=(
     "podman|optional|Containers (#6)|-|container engine"
     "psql|optional|SQL (#8)|-|Postgres client"
     "sqlcmd|optional|SQL (#8)|-|SQL Server client (go-sqlcmd)"
-    "dotnet|optional|.NET (#10/#11)|-|.NET SDK"
-    "easydotnet|optional|.NET (#10/#11)|-|EasyDotnet global tool (easy-dotnet.nvim)"
-    "dncdbg|optional|.NET (#10/#11)|-|.NET debug adapter"
+    "dotnet|optional|.NET (#10/#11)|10|.NET SDK (10+ for the Roslyn LSP; projects may target older)"
+    "easydotnet|optional|.NET (#10/#11)|-|EasyDotnet global tool (easy-dotnet.nvim server)"
+    "roslyn-ls|optional|.NET (#10/#11)|-|roslyn-language-server (C# LSP for easy-dotnet)"
+    "dncdbg|optional|.NET (#10/#11)|-|.NET debug adapter (easy-dotnet + launch.json coreclr)"
     "python3|optional|Python (#12)|-|python interpreter"
     "debugpy|optional|Python (#12)|-|python debug adapter"
     "node|optional|JS / tooling (#15)|-|Mason LSPs, vscode-js-debug"
@@ -161,12 +162,19 @@ HINT[dotnet.ubuntu]="sudo apt install dotnet-sdk-10.0"
 HINT[dotnet.arch]="sudo pacman -S dotnet-sdk"
 HINT[dotnet.alpine]="sudo apk add dotnet10-sdk   (recent Alpine/edge; older releases: use dotnet-install.sh below)"
 HINT[dotnet.any]="curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0"
-WSL_NOTE[dotnet]="install the Linux SDK inside WSL; the Windows dotnet.exe on PATH will not work with nvim"
+WSL_NOTE[dotnet]="install the Linux SDK inside WSL; the Windows dotnet.exe on PATH will not work with nvim
+(the Roslyn LSP needs SDK 10+)"
 
-HINT[easydotnet.any]="dotnet tool install -g EasyDotnet   (needs dotnet; ~/.dotnet/tools must be on PATH)"
+HINT[easydotnet.any]="dotnet tool install -g EasyDotnet   (needs dotnet; ~/.dotnet/tools must be on PATH;
+nvim leaves easy-dotnet off until it is installed)"
 
-HINT[dncdbg.any]="download a release from the dncdbg project's GitHub releases page (glibc build; musl
-build on alpine), then put dncdbg on PATH or set DNCDBG_PATH=/path/to/dncdbg"
+HINT[roslyn-ls.any]="dotnet tool install -g roslyn-language-server --prerelease   (needs SDK 10+;
+nvim keeps the C# LSP off until it is installed)"
+
+HINT[dncdbg.any]="bundled with EasyDotnet (dotnet tool install -g EasyDotnet), or a release from
+https://github.com/viewizard/dncdbg/releases (musl build on alpine) on PATH / DNCDBG_PATH=/path/to/dncdbg"
+WSL_NOTE[dncdbg]="the release/bundled dncdbg needs glibc >= 2.38 (Ubuntu 24.04+, Debian 13); on Ubuntu 22.04 /
+Debian 12 upgrade the distro or build dncdbg from source (clang) and set DNCDBG_PATH"
 
 HINT[python3.fedora]="sudo dnf install python3"
 HINT[python3.ubuntu]="sudo apt install python3 python3-venv"
@@ -265,7 +273,8 @@ fi
 [ "$FAMILY" = unknown ] && ALL_HINTS=1
 
 # --------------------------------------------------------------------------------------------
-# Detectors. Each sets FOUND_PATH / FOUND_VER / FOUND_NOTE and returns 0 if found.
+# Detectors. Each sets FOUND_PATH / FOUND_VER / FOUND_NOTE and returns 0 if found. A found tool that
+# is unusable sets FOUND_PROBLEM (shown as WARN for optional tools, FAIL for required ones).
 # Tools without a detect_<id> function use detect_generic.
 # --------------------------------------------------------------------------------------------
 detect_generic() {
@@ -311,12 +320,28 @@ detect_docker() {
     return 0
 }
 
+DOTNET_TOOLS_DIR="${DOTNET_CLI_HOME:-$HOME}/.dotnet/tools"
+
+# Tools dir that holds dotnet-easydotnet (on PATH, else the default global tools dir).
+easydotnet_tools_dir() {
+    local exe
+    if exe=$(command -v dotnet-easydotnet 2>/dev/null); then
+        dirname "$exe"
+    else
+        echo "$DOTNET_TOOLS_DIR"
+    fi
+}
+
 detect_easydotnet() {
-    local store="$HOME/.dotnet/tools/.store/easydotnet" line
+    local dir store line
+    dir=$(easydotnet_tools_dir)
+    store="$dir/.store/easydotnet"
     if [ -d "$store" ]; then
-        FOUND_PATH="$store"
+        FOUND_PATH="$dir/dotnet-easydotnet"
         # shellcheck disable=SC2012  # version dir names are plain
-        FOUND_VER=$(ls "$store" 2>/dev/null | first_version)
+        FOUND_VER=$(ls "$store" 2>/dev/null | sort -V | tail -n 1 | first_version)
+        command -v dotnet-easydotnet >/dev/null 2>&1 \
+            || FOUND_NOTE="$dir not on PATH (nvim adds it; bashrc too)"
         return 0
     fi
     command -v dotnet >/dev/null 2>&1 || return 1
@@ -327,17 +352,48 @@ detect_easydotnet() {
     return 0
 }
 
-# Not version-probed: running a debug adapter may start it listening on stdio.
-# (#10/#11: if dncdbg gets a fixed install dir, add it here.)
+# Same lookup as the easy-dotnet server: ~/.dotnet/tools (+ DOTNET_CLI_HOME's), then PATH. Not executed (it is an LSP
+# server); the version comes from the tool store directory name.
+detect_roslyn_ls() {
+    local p store
+    if [ -x "$HOME/.dotnet/tools/roslyn-language-server" ]; then
+        p="$HOME/.dotnet/tools/roslyn-language-server"
+    elif [ -x "$DOTNET_TOOLS_DIR/roslyn-language-server" ]; then
+        p="$DOTNET_TOOLS_DIR/roslyn-language-server"  # nvim puts this dir on PATH
+    else
+        p=$(command -v roslyn-language-server 2>/dev/null) || return 1
+    fi
+    FOUND_PATH=$p
+    store="$(dirname "$p")/.store/roslyn-language-server"
+    # shellcheck disable=SC2012  # version dir names are plain
+    [ -d "$store" ] && FOUND_VER=$(ls "$store" 2>/dev/null | sort -V | tail -n 1)
+    return 0
+}
+
+# Same order as nvim/lua/myconfig/dotnet.lua (dncdbg_path): $DNCDBG_PATH, dncdbg on PATH, then the
+# copy bundled in the EasyDotnet tool store. `dncdbg --version` only prints and exits; a failure
+# usually means the glibc build cannot run here (needs glibc >= 2.38).
 detect_dncdbg() {
-    if FOUND_PATH=$(command -v dncdbg 2>/dev/null); then
-        return 0
-    fi
+    local p="" rid=linux-x64 out
+    case "$(uname -m 2>/dev/null)" in aarch64|arm64) rid=linux-arm64 ;; esac
     if [ -n "${DNCDBG_PATH:-}" ] && [ -x "$DNCDBG_PATH" ]; then
-        FOUND_PATH=$DNCDBG_PATH
-        return 0
+        p=$DNCDBG_PATH
+    elif p=$(command -v dncdbg 2>/dev/null); then
+        :
+    else
+        p=$(find "$(easydotnet_tools_dir)/.store/easydotnet" -path "*/tools/dncdbg/$rid/dncdbg" -type f 2>/dev/null \
+            | sort -V | tail -n 1)
+        [ -n "$p" ] || return 1
+        FOUND_NOTE="bundled with EasyDotnet"
     fi
-    return 1
+    FOUND_PATH=$p
+    if out=$(probe "$p" --version 2>&1); then
+        FOUND_VER=$(echo "$out" | first_version)
+    else
+        out=$(echo "$out" | grep -m 1 -oE "GLIBC[A-Z]*_[0-9.]+' not found" || echo "$out" | head -n 1)
+        FOUND_PROBLEM="does not run here (${out:-no output}); release build needs glibc >= 2.38 (Ubuntu 24.04+), else build it and set DNCDBG_PATH"
+    fi
+    return 0
 }
 
 # Lookup order (#12 must use the same): $DEBUGPY_PYTHON, ~/.virtualenvs/debugpy, Mason's
@@ -427,7 +483,7 @@ note() { # colour text
 check_tool() { # registry line
     local id level group min purpose fn tag colour detail ver
     IFS='|' read -r id level group min purpose <<<"$1"
-    FOUND_PATH="" FOUND_VER="" FOUND_NOTE=""
+    FOUND_PATH="" FOUND_VER="" FOUND_NOTE="" FOUND_PROBLEM=""
     fn="detect_${id//-/_}"
 
     [ "$level" = required ] && REQ_TOTAL=$((REQ_TOTAL + 1))
@@ -442,6 +498,8 @@ check_tool() { # registry line
     local problem=""
     if [ $found = 0 ]; then
         problem="not found"
+    elif [ -n "$FOUND_PROBLEM" ]; then
+        problem=$FOUND_PROBLEM
     elif [ "$IS_WSL" = 1 ] && [[ "$FOUND_PATH" == /mnt/* ]]; then
         problem="resolves to a Windows binary ($FOUND_PATH); install it inside the distro"
     elif [ "$min" != "-" ]; then

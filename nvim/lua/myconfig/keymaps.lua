@@ -4,6 +4,7 @@
 -- (vim-tmux-navigator, plugins/navigator.lua) and <C-\> (remote-send prefix).
 -- Debugger keys (F5, F6, F9-F11 and their Shift/Ctrl forms, <leader>d...) are defined in
 -- myconfig/dap.lua.
+-- .NET keys (<leader>n...) are defined in myconfig/dotnet.lua.
 local map = vim.keymap.set
 
 local function opts(desc)

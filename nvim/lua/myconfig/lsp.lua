@@ -2,9 +2,9 @@
 -- nvim-lspconfig's lsp/<name>.lua files; binaries are installed by mason.
 local M = {}
 
--- Mason-installed and enabled at startup. csharp_ls may be replaced by Roslyn
--- when easy-dotnet is added.
-M.servers = { "ts_ls", "html", "csharp_ls", "sqlls", "lua_ls", "pyright" }
+-- Mason-installed and enabled at startup. C#: Roslyn via easy-dotnet (plugins/dotnet.lua,
+-- client `easy_dotnet`; the maps below apply to it too).
+M.servers = { "ts_ls", "html", "sqlls", "lua_ls", "pyright" }
 
 function M.setup()
   vim.lsp.config("*", {
