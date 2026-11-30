@@ -56,6 +56,8 @@
 --   A plugin that `require("dap")`s from its own setup and has its own load triggers may instead
 --   stay lazy on those (easy-dotnet: C# buffers / :Dotnet / <leader>n, see plugins/dotnet.lua).
 --   .NET (#10): <leader>n... keys, launch.json "coreclr" runs on dncdbg (myconfig/dotnet.lua).
+--   JS/Chrome (#15): reference for a function adapter + enrich_config + opts-function spec:
+--   myconfig/dap_js.lua + plugins/dap_js.lua (launch.json "chrome"/"node", dedicated Chrome profile).
 --   require("myconfig.dap").register({ adapters =, aliases =, configurations = }) does the same at
 --   runtime. Aliases resolve when a session starts (so order does not matter) and never replace an
 --   adapter that already exists under the alias name. Extra configuration sources (e.g. launch.json

@@ -12,7 +12,8 @@
 # Read-only guarantee: this never installs, writes, starts or enables anything (no sudo, no package
 # managers). The only commands it runs are `command -v`, `<tool> --version`/`tmux -V`, `docker info`,
 # `dotnet tool list -g`, `dncdbg --version`, `python -B -c 'import debugpy'`, `systemctl --user is-enabled|is-active`
-# and the read-only bin/dev-container-engine helper. SQL auth (#20) also reads krb5.conf (+ its
+# and the read-only bin/dev-container-engine helper. Chrome (#15) is only asked for `--version` (opens no
+# window). SQL auth (#20) also reads krb5.conf (+ its
 # include/includedir files) and runs `klist -s`, `klist -V` and the ODBC `sqlcmd -?`.
 #
 # To add a check: append a line to TOOLS, optionally define detect_<id> (with "-" mapped to "_"),
@@ -71,6 +72,7 @@ TOOLS=(
     "debugpy|optional|Python (#12)|-|python debug adapter"
     "node|optional|JS / tooling (#15)|-|Mason LSPs, vscode-js-debug"
     "js-debug|optional|JS / tooling (#15)|-|vscode-js-debug adapter"
+    "chrome|optional|JS / tooling (#15)|-|browser for pwa-chrome (js-debug)"
     "claude|optional|Agent (#14)|-|Claude Code CLI"
 )
 
@@ -222,8 +224,16 @@ HINT[node.arch]="sudo pacman -S nodejs npm"
 HINT[node.alpine]="sudo apk add nodejs npm"
 WSL_NOTE[node]="install node inside WSL; a Windows node/npm on PATH (via /mnt/c) breaks Mason"
 
-HINT[js-debug.any]=":MasonInstall js-debug-adapter in nvim (needs node), or set VSCODE_JS_DEBUG_PATH"
+HINT[js-debug.any]=":MasonInstall js-debug-adapter in nvim (needs node), or extract js-debug-dap-v<ver>.tar.gz from
+github.com/microsoft/vscode-js-debug/releases and set VSCODE_JS_DEBUG_PATH to js-debug/src/dapDebugServer.js
+(or the js-debug dir)"
 WSL_NOTE[js-debug]="Chrome debugging on WSL2 is tracked separately (#19)"
+
+HINT[chrome.fedora]="sudo dnf install chromium   (or google-chrome-stable from Google's repo)"
+HINT[chrome.ubuntu]="google-chrome-stable .deb from https://www.google.com/chrome (apt's chromium is a snap shim)"
+HINT[chrome.arch]="sudo pacman -S chromium"
+HINT[chrome.alpine]="sudo apk add chromium"
+WSL_NOTE[chrome]="Windows Chrome from WSL2 is tracked separately (#19)"
 
 HINT[claude.any]="curl -fsSL https://claude.ai/install.sh | bash"
 HINT[claude.alpine]="sudo apk add libgcc libstdc++ ripgrep, then curl -fsSL https://claude.ai/install.sh | bash
@@ -489,18 +499,46 @@ detect_debugpy() {
     return 1
 }
 
+# Same lookup as nvim/lua/myconfig/dap_js.lua (server_path): $VSCODE_JS_DEBUG_PATH (the dapDebugServer.js
+# file, the extracted js-debug dir or its parent) wins; else Mason's js-debug-adapter package. Keep in sync.
 detect_js_debug() {
-    local p="${VSCODE_JS_DEBUG_PATH:-}"
-    if [ -n "$p" ] && [ -e "$p" ]; then
+    local p="${VSCODE_JS_DEBUG_PATH:-}" c receipt
+    if [ -n "$p" ]; then
+        for c in "$p" "${p%/}/src/dapDebugServer.js" "${p%/}/js-debug/src/dapDebugServer.js"; do
+            if [ -f "$c" ] && [[ "$c" == *dapDebugServer.js ]]; then
+                FOUND_PATH=$c
+                FOUND_NOTE="VSCODE_JS_DEBUG_PATH"
+                return 0
+            fi
+        done
         FOUND_PATH=$p
+        FOUND_PROBLEM="VSCODE_JS_DEBUG_PATH has no dapDebugServer.js (point it at that file or the js-debug dir)"
         return 0
     fi
     p="${XDG_DATA_HOME:-$HOME/.local/share}/nvim/mason/packages/js-debug-adapter"
-    if [ -d "$p" ]; then
-        FOUND_PATH=$p
-        return 0
+    [ -f "$p/js-debug/src/dapDebugServer.js" ] || return 1
+    FOUND_PATH="$p/js-debug/src/dapDebugServer.js"
+    receipt="$p/mason-receipt.json"
+    # "id": "pkg:github/microsoft/vscode-js-debug@v1.140.0"
+    [ -f "$receipt" ] && FOUND_VER=$(grep -oE 'vscode-js-debug@v[0-9.]+' "$receipt" | head -n 1 | first_version)
+    return 0
+}
+
+# Same order as js-debug's Linux browser discovery: $CHROME_PATH, then the Chrome channels and Chromium on PATH.
+detect_chrome() {
+    local c
+    if [ -n "${CHROME_PATH:-}" ] && [ -x "$CHROME_PATH" ]; then
+        FOUND_PATH=$CHROME_PATH
+        FOUND_NOTE="CHROME_PATH"
+    else
+        for c in google-chrome-unstable google-chrome-dev google-chrome-beta google-chrome-canary \
+            google-chrome-stable google-chrome chromium-browser chromium; do
+            FOUND_PATH=$(command -v "$c" 2>/dev/null) && break
+        done
+        [ -n "$FOUND_PATH" ] || return 1
     fi
-    return 1
+    FOUND_VER=$(PROBE_TIMEOUT=5 probe "$FOUND_PATH" --version 2>/dev/null | first_version)
+    return 0
 }
 
 # --------------------------------------------------------------------------------------------
