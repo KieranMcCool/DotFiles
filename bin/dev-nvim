@@ -42,7 +42,10 @@
 #
 # tmux hooks set on the session (for popups / other tools): option @dev_nvim_pane (pane id
 # of main nvim), @dev_nvim_socket, and pane option @dev_role=editor on that pane (for other
-# roles: @dev_ROLE_pane, @dev_ROLE_socket, @dev_role=ROLE).
+# roles: @dev_ROLE_pane, @dev_ROLE_socket, @dev_role=ROLE), and @dev_env = the -e list (one
+# NAME=VALUE per line) so bin/dev-persist can restart it the same way after a reboot.
+# A freshly started nvim is only used once its startup (incl. reloading its session, see
+# nvim/lua/myconfig/session.lua) is done, so FILEs / EXCMD land on top of the restored session.
 #
 # WSL2 / portability: if XDG_RUNTIME_DIR is unset, missing or not writable (WSL2 without
 # systemd, containers), sockets go in ${TMPDIR:-/tmp}/nvim-dev-<uid>/ (mode 700, must be
@@ -151,13 +154,16 @@ fi
 # rexpr EXPR: evaluate EXPR in main nvim, print the result. Exit status 124 = no answer.
 rexpr() { timeout "${REXPR_TIMEOUT:-5}" nvim --clean --headless --server "$sock" --remote-expr "$1"; }
 
-# Probe: 0 = answers, 1 = nothing there / refused, 2 = accepts but doesn't answer (busy).
+# Probe: 0 = answers, 1 = nothing there / refused, 2 = accepts but doesn't answer (busy),
+# 3 = answers but still starting (VimEnter not done: e.g. its session is being restored,
+# files sent now could be replaced by it).
 probe() {
     local out rc
     [ -e "$sock" ] || return 1
-    out=$(REXPR_TIMEOUT=2 rexpr 1 2>&1)
+    out=$(REXPR_TIMEOUT=2 rexpr v:vim_did_enter 2>&1)
     rc=$?
     [ $rc -eq 0 ] && [ "$out" = 1 ] && return 0
+    [ $rc -eq 0 ] && [ "$out" = 0 ] && return 3
     [ $rc -eq 124 ] && return 2
     case "$out" in *"connection refused"*) return 1 ;; esac
     return 2
@@ -170,7 +176,7 @@ wait_up() {
     local i
     for ((i = 0; i < 150; i++)); do
         probe && return 0
-        pane_alive "$1" || die "nvim exited during startup; run 'nvim --listen $sock' to see why"
+        [ -z "$1" ] || pane_alive "$1" || die "nvim exited during startup; run 'nvim --listen $sock' to see why"
         sleep 0.1
     done
     echo "dev-nvim: nvim did not answer on $sock within 15s; its window shows:" >&2
@@ -182,11 +188,13 @@ ensure() {
     local state root pane kv
     probe; state=$?
     [ $state -eq 0 ] && return 0
+    if [ $state -eq 3 ]; then wait_up "$(sopt "$opt_pane")"; return 0; fi
     # Serialize starting (released when this script exits). Lock = the socket's directory.
     if command -v flock >/dev/null 2>&1 && exec 9<"$(dirname -- "$sock")"; then
         flock -w 30 9 || die "timed out waiting for another dev-nvim to start nvim"
         probe; state=$?
         [ $state -eq 0 ] && return 0
+        if [ $state -eq 3 ]; then wait_up "$(sopt "$opt_pane")"; return 0; fi
     fi
     if [ $state -eq 2 ]; then
         die "nvim at $sock is not answering (busy, e.g. a 'Press ENTER' prompt: answer it and retry); not starting another one"
@@ -216,6 +224,9 @@ ensure() {
     tmux set-option -t "=$session:" "$opt_pane" "$pane" \; \
         set-option -t "=$session:" "$opt_sock" "$sock" \; \
         set-option -p -t "$pane" @dev_role "$role" 2>/dev/null
+    # Remembered for bin/dev-persist, which restarts this nvim after a reboot.
+    [ ${#envs[@]} -eq 0 ] \
+        || tmux set-option -p -t "$pane" @dev_env "$(printf '%s\n' "${envs[@]}")" 2>/dev/null
     wait_up "$pane"
 }
 

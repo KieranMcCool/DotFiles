@@ -20,6 +20,9 @@
 # any name (e.g. after prefix $ rename) is reused. A plain tmux session with the same name
 # that dev didn't create is simply attached to, unchanged.
 #
+# After a reboot the first `dev` (or plain `tmux`) restores all saved sessions, layouts,
+# nvims and agents (bin/dev-persist, wired up in tmux.conf), then continues as above.
+#
 # Environment:
 #   DEV_REPO_ROOTS  colon-separated dirs searched (2 levels deep) for git repos by the picker
 #                   (default ~/Documents/repos:~/repos:~/src:~/code:~/projects)
@@ -102,6 +105,10 @@ fi
 dir=$(cd -- "$target" && pwd -P) || die "cannot enter $target" 2
 
 # --- Session name -----------------------------------------------------------------------
+# On a fresh server (e.g. after a reboot) this loads tmux.conf, which restores the saved
+# sessions first (bin/dev-persist), so an existing session for DIR is found and reused.
+tmux start-server 2>/dev/null
+
 sanitize() { local s=${1//[^A-Za-z0-9_-]/_}; printf '%s\n' "${s:-_}"; }
 exists() { tmux has-session -t "=$1" 2>/dev/null; }
 root_of() { tmux show-options -qv -t "=$1:" @dev_root 2>/dev/null; }

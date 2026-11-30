@@ -16,5 +16,6 @@ vim.g.loaded_node_provider = 0
 require("myconfig.settings")
 require("myconfig.clipboard")
 require("myconfig.lazy")
+require("myconfig.session").setup()
 require("myconfig.keymaps")
 require("myconfig.autocmds")

@@ -6,8 +6,18 @@ local group = vim.api.nvim_create_augroup("myconfig_autocmds", { clear = true })
 -- an editor window rather than the tree.
 vim.api.nvim_create_autocmd("VimEnter", {
   group = group,
+  nested = true, -- files a session reopens get their BufRead/FileType autocmds (ft, LSP, ...)
   callback = function(data)
     if #vim.api.nvim_list_uis() == 0 then
+      return
+    end
+    -- nvims of dev sessions reopen their last session (myconfig/session.lua); the tree
+    -- comes back only if it was open.
+    if require("myconfig.session").load() then
+      if vim.g.DevTreeOpen == 1 then
+        require("nvim-tree.api").tree.open()
+        vim.cmd.wincmd("p")
+      end
       return
     end
     -- Tool instances started by `dev-nvim --role X` (e.g. the SQL nvim) get no tree.

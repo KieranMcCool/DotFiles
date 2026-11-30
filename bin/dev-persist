@@ -1,0 +1,551 @@
+#!/usr/bin/env bash
+# dev-persist: save the tmux server's sessions and restore them after a reboot (or a kill-server).
+#
+# Usage: dev-persist save [--quiet] [--debounce SECS] [--throttle SECS]
+#        dev-persist restore [--auto] [--dry-run] [--file PATH] [SESSION...]
+#        dev-persist status | clear
+#   save      snapshot every session: windows (index, name, layout, active, zoom), panes (cwd,
+#             active), `dev` hooks (@dev_* options, DEV_* session env, pane @dev_role) and what
+#             to restart: the session's nvims (dev-nvim's editor / --role instances), a running
+#             agent in the agent pane, an nvim started from a shell. Other programs (servers,
+#             ssh, ...) and scrollback are not saved; their panes come back as shells in the cwd.
+#     --debounce N  (tmux hooks) save N seconds after the last of a burst of calls
+#     --throttle N  (status-right #()) save only if the snapshot is older than N seconds
+#   restore   recreate saved sessions that don't exist (exact name match); existing ones are
+#             left alone, so it is safe to run again. SESSION... limits it to those names.
+#     --auto      the tmux.conf path: once per server start, quiet (warnings go to the log file)
+#     --dry-run   print what would be restored
+#     --file F    restore from F (e.g. the .prev snapshot) instead of the current one
+#   status    show the snapshot file, its age and sessions
+#   clear     move the snapshot aside (to .prev): the next server start restores nothing
+#
+# tmux.conf restores once when the tmux server starts (so the first `tmux` / `dev` after a
+# reboot brings everything back) and saves on structural changes (hooks, debounced) plus
+# every 5 minutes while a client is attached (catches `cd` in panes). A reboot kills tmux
+# without warning, so the last snapshot is what comes back. A snapshot is never written with
+# zero sessions, so killing the server keeps the last one: a session you closed just before
+# the server went away comes back (use `dev-persist clear`, or close it while others run).
+#
+# Restored processes:
+#   nvim of dev-nvim (window `editor`, `sql`, ...): restarted on its saved socket with its
+#     role/env; nvim then reloads its own session (nvim/lua/myconfig/session.lua).
+#   agent pane: DEV_AGENT_RESTORE_CMD if set (empty = leave a shell); else, if the agent ran
+#     at save time: `claude --continue` for claude (reopens its last conversation in that
+#     directory), any other agent is started again with its saved arguments. Nothing is
+#     started when DEV_AGENT_CMD is set to empty (no agents wanted).
+#   nvim run from a shell: typed back in with the same arguments (e.g. its --listen socket).
+#
+# Files: $DEV_PERSIST_DIR (default ${XDG_STATE_HOME:-~/.local/state}/dev-persist)/<server>.tsv,
+# one per tmux server socket (`default`, or the -L name), mode 600; <server>.tsv.prev = the
+# snapshot before the set of sessions last changed (or before `clear`); <server>.log =
+# warnings of automatic restores.
+#
+# Environment / options:
+#   tmux option @dev_persist off      (e.g. in ~/.tmux.local.conf) disables saving and the
+#                                     automatic restore
+#   DEV_PERSIST_NO_RESTORE=1 tmux     start a server without restoring (that start only)
+#   DEV_AGENT_RESTORE_CMD             command typed into restored agent panes (see above),
+#                                     e.g. 'codex resume --last'; set it in the environment
+#                                     tmux starts with or via set-environment -g
+#   DEV_PERSIST_DIR                   snapshot directory
+# These are read from the tmux server's environment for the automatic restore.
+#
+# WSL2: `wsl --shutdown` is a reboot; snapshots live on the Linux filesystem. Process
+# detection needs /proc (Linux, WSL2); elsewhere panes come back as shells.
+# Needs bash >= 4.4, tmux >= 3.2, coreutils (stat, timeout), nvim.
+#
+# Exit: 0 ok (also "nothing to do"), 1 runtime error, 2 usage error.
+
+set -u
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
+die() { echo "dev-persist: $1" >&2; exit "${2:-1}"; }
+
+TAB=$'\t' US=$'\x1f' NL=$'\n'
+FORMAT_VERSION=1
+SHELLS=" bash zsh fish sh dash ksh mksh tcsh csh ash nu xonsh elvish "
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+quiet=0 debounce="" throttle="" auto=0 dryrun=0 file_arg=""
+only=()
+case "$cmd" in
+    save)
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --quiet) quiet=1; shift ;;
+                --debounce) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--debounce needs SECONDS" 2; debounce=$2; shift 2 ;;
+                --throttle) [[ ${2:-} =~ ^[0-9]+$ ]] || die "--throttle needs SECONDS" 2; throttle=$2; shift 2 ;;
+                *) echo "dev-persist: unknown save option '$1'" >&2; exit 2 ;;
+            esac
+        done ;;
+    restore)
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --auto) auto=1; quiet=1; shift ;;
+                --dry-run) dryrun=1; shift ;;
+                --file) [ $# -ge 2 ] || die "--file needs PATH" 2; file_arg=$2; shift 2 ;;
+                -*) echo "dev-persist: unknown restore option '$1'" >&2; exit 2 ;;
+                *) only+=("$1"); shift ;;
+            esac
+        done ;;
+    status|clear) [ $# -eq 0 ] || die "$cmd takes no arguments" 2 ;;
+    -h|--help|help) usage; exit 0 ;;
+    "") usage >&2; exit 2 ;;
+    *) echo "dev-persist: unknown command '$cmd'" >&2; usage >&2; exit 2 ;;
+esac
+
+command -v tmux >/dev/null 2>&1 || die "tmux not found"
+
+# --- Paths ----------------------------------------------------------------------------
+dir=${DEV_PERSIST_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/dev-persist}
+dir=${dir%/}
+
+# Name of the tmux server we talk to: basename of its socket ($TMUX inside tmux and in
+# run-shell / #() jobs; else ask the server; else tmux's default).
+server_name() {
+    local s=""
+    [ -n "${TMUX:-}" ] && s=${TMUX%%,*}
+    [ -n "$s" ] || s=$(tmux display-message -p '#{socket_path}' 2>/dev/null)
+    s=$(basename -- "${s:-default}")
+    printf '%s\n' "${s//[^A-Za-z0-9._-]/_}"
+}
+name=$(server_name)
+state="$dir/$name.tsv"
+logfile="$dir/$name.log"
+
+ensure_dir() {
+    [ -d "$dir" ] || mkdir -p -m 700 "$dir" 2>/dev/null || die "cannot create $dir"
+}
+mtime() { stat -c %Y -- "$1" 2>/dev/null || echo 0; }
+now() { printf '%(%s)T\n' -1; }
+persist_off() { [ "$(tmux show-options -gqv @dev_persist 2>/dev/null)" = off ]; }
+
+# split LINE: fields of a tab-separated line into F (empty fields kept).
+split() {
+    local l=$1
+    F=()
+    while [[ $l == *"$TAB"* ]]; do F+=("${l%%"$TAB"*}"); l=${l#*"$TAB"}; done
+    F+=("$l")
+}
+
+# --- Save -----------------------------------------------------------------------------
+# fg_pid PANE_PID: the foreground process of the pane's terminal (what tmux reports as
+# pane_current_command), from /proc/PID/stat field tpgid.
+fg_pid() {
+    local s
+    s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    s=${s##*) }
+    set -- $s
+    [ "${6:-0}" -gt 0 ] 2>/dev/null || return 1
+    printf '%s\n' "$6"
+}
+
+# argv PID: the process's arguments, shell-quoted on one line.
+argv() {
+    local -a a
+    [ -r "/proc/$1/cmdline" ] || return 1
+    mapfile -d '' -t a <"/proc/$1/cmdline" 2>/dev/null || return 1
+    [ ${#a[@]} -gt 0 ] || return 1
+    printf '%q ' "${a[@]}" | sed 's/ $//'
+}
+
+# listen_of PID: the --listen argument of an nvim process.
+listen_of() {
+    local -a a
+    local i
+    mapfile -d '' -t a <"/proc/$1/cmdline" 2>/dev/null || return 1
+    for ((i = 0; i < ${#a[@]} - 1; i++)); do
+        [ "${a[i]}" = --listen ] && { printf '%s\n' "${a[i + 1]}"; return 0; }
+    done
+    return 1
+}
+
+is_embed() { tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null | grep -qx -- --embed; }
+
+# pane_line SESSION WIN PANE ACTIVE ROLE PID PANE_ID CWD
+pane_line() {
+    local s=$1 w=$2 p=$3 act=$4 role=$5 pid=$6 id=$7 cwd=$8 env="" kind=shell cmd="" fg comm
+    case "$cwd" in *"$TAB"*|*"$NL"*|"") cwd=$HOME ;; esac
+    fg=$(fg_pid "$pid") || fg=""
+    case "$role" in
+        agent)
+            kind=agent
+            if [ -n "$fg" ] && [ "$fg" != "$pid" ]; then
+                cmd=$(argv "$fg") || cmd=""
+                # e.g. a node-based claude whose argv[0] is node: comm says what it is.
+                [ "$(cat "/proc/$fg/comm" 2>/dev/null)" = claude ] \
+                    && [[ ${cmd%% *} != claude && ${cmd%% *} != */claude ]] && cmd=claude
+            fi ;;
+        shell|"")
+            if [ -n "$fg" ] && [ "$fg" != "$pid" ]; then
+                comm=$(cat "/proc/$fg/comm" 2>/dev/null)
+                case "$comm" in
+                    nvim|vim|vi|view)
+                        if ! is_embed "$fg"; then kind=nvim; cmd=$(argv "$fg") || kind=shell; fi ;;
+                esac
+            fi ;;
+        *)  # an nvim of dev-nvim (editor, or --role X): restart it on its socket
+            kind=dnvim
+            [ -n "$fg" ] && cmd=$(listen_of "$fg") || cmd=""
+            [ -n "$cmd" ] || cmd=$(listen_of "$pid") || cmd=""
+            # Environment dev-nvim started it with (-e NAME=VALUE, one per line).
+            env=$(tmux show-options -pqv -t "$id" @dev_env 2>/dev/null)
+            env=${env//"$NL"/"$US"}
+            case "$env" in *"$TAB"*) env="" ;; esac ;;
+    esac
+    case "$cmd" in *"$TAB"*|*"$NL"*) cmd=""; [ "$kind" = nvim ] && kind=shell ;; esac
+    printf 'P\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$w" "$p" "$act" "$role" "$kind" \
+        "$cmd" "$env" "$cwd"
+}
+
+# snapshot: print the whole state file to stdout; status 3 = no sessions (don't write).
+snapshot() {
+    local sessions windows panes line s o v seen=" " group
+    local -A keep=()
+    sessions=$(tmux list-sessions -F "#{session_name}${TAB}#{session_grouped}${TAB}#{session_group}" \
+        2>/dev/null) || return 3
+    [ -n "$sessions" ] || return 3
+    windows=$(tmux list-windows -a -F "#{session_name}${TAB}#{window_index}${TAB}#{automatic-rename}${TAB}#{window_active}${TAB}#{window_zoomed_flag}${TAB}#{window_width}${TAB}#{window_height}${TAB}#{window_layout}${TAB}#{window_name}" 2>/dev/null) || return 3
+    panes=$(tmux list-panes -a -F "#{session_name}${TAB}#{window_index}${TAB}#{pane_index}${TAB}#{pane_active}${TAB}#{@dev_role}${TAB}#{pane_pid}${TAB}#{pane_current_command}${TAB}#{pane_id}${TAB}#{pane_current_path}" 2>/dev/null) || return 3
+
+    printf '#dev-persist\t%s\t%s\t%s\n' "$FORMAT_VERSION" "$(now)" "$(tmux -V 2>/dev/null)"
+    while IFS= read -r line; do
+        split "$line"
+        [ ${#F[@]} -eq 3 ] || continue
+        s=${F[0]}
+        if [ "${F[1]}" = 1 ]; then    # grouped: keep only the first session of each group
+            group="${F[2]}"
+            [[ $seen == *" $group "* ]] && continue
+            seen+="$group "
+        fi
+        keep[$s]=1
+        printf 'S\t%s\n' "$s"
+        # @dev_* session options (raw values) and DEV_* session environment.
+        for o in $(tmux show-options -t "=$s:" 2>/dev/null | awk '$1 ~ /^@dev_[A-Za-z0-9_]+$/ { print $1 }'); do
+            v=$(tmux show-options -qv -t "=$s:" "$o" 2>/dev/null)
+            case "$v" in *"$TAB"*|*"$NL"*) continue ;; esac
+            printf 'O\t%s\t%s\t%s\n' "$s" "$o" "$v"
+        done
+        tmux show-environment -t "=$s" 2>/dev/null | while IFS= read -r v; do
+            [[ $v =~ ^DEV_[A-Za-z0-9_]*= ]] || continue
+            case "$v" in *"$TAB"*) continue ;; esac
+            printf 'E\t%s\t%s\t%s\n' "$s" "${v%%=*}" "${v#*=}"
+        done
+    done <<<"$sessions"
+    while IFS= read -r line; do
+        split "$line"
+        [ ${#F[@]} -ge 9 ] && [ -n "${keep[${F[0]}]:-}" ] || continue
+        v=${line#*"$TAB"*"$TAB"*"$TAB"*"$TAB"*"$TAB"*"$TAB"*"$TAB"*"$TAB"}   # window name (last)
+        v=${v//"$TAB"/ }
+        printf 'W\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${F[0]}" "${F[1]}" "${F[2]}" "${F[3]}" \
+            "${F[4]}" "${F[5]}" "${F[6]}" "${F[7]}" "$v"
+    done <<<"$windows"
+    while IFS= read -r line; do
+        split "$line"
+        [ ${#F[@]} -ge 9 ] && [ -n "${keep[${F[0]}]:-}" ] || continue
+        v=${line#*"$TAB"*"$TAB"*"$TAB"*"$TAB"*"$TAB"*"$TAB"*"$TAB"*"$TAB"}   # cwd (last)
+        pane_line "${F[0]}" "${F[1]}" "${F[2]}" "${F[3]}" "${F[4]}" "${F[5]}" "${F[7]}" "$v"
+    done <<<"$panes"
+    # (A pane cwd containing a tab can't be split reliably: pane_line falls back to $HOME.)
+}
+
+session_names() { [ -r "$1" ] && awk -F '\t' '$1 == "S" { print $2 }' "$1"; }
+
+save_now() {
+    local tmp data rc
+    persist_off && return 0
+    data=$(snapshot); rc=$?
+    [ $rc -eq 0 ] && [ -n "$data" ] || return 0    # no server / no sessions: keep the old one
+    ensure_dir
+    if [ -s "$state" ] && [ "$(session_names "$state" | sort)" != \
+            "$(printf '%s\n' "$data" | awk -F '\t' '$1 == "S" { print $2 }' | sort)" ]; then
+        cp -p -- "$state" "$state.prev" 2>/dev/null
+    fi
+    tmp="$state.tmp.$$"
+    ( umask 077; printf '%s\n' "$data" >"$tmp" ) || { rm -f -- "$tmp"; die "cannot write $tmp"; }
+    mv -f -- "$tmp" "$state" || { rm -f -- "$tmp"; die "cannot write $state"; }
+    [ -n "${DEV_PERSIST_DEBUG:-}" ] && echo "$(now) saved" >>"$dir/$name.debug"
+    [ "$quiet" -eq 1 ] || echo "dev-persist: saved $(session_names "$state" | wc -l) session(s) to $state"
+    return 0
+}
+
+do_save() {
+    # Cheap exit first: the throttled path runs on every status-line refresh.
+    if [ -n "$throttle" ] && [ -e "$state" ] && [ $(($(now) - $(mtime "$state"))) -lt "$throttle" ]; then
+        exit 0
+    fi
+    persist_off && exit 0
+    if [ -z "$debounce" ]; then save_now; exit 0; fi
+    # Debounce: every call marks the state dirty; one saver (holding the lock dir) sleeps
+    # until a burst of calls is over, then saves.
+    ensure_dir
+    local dirty="$dir/.dirty-$name" lock="$dir/.lock-$name"
+    touch -- "$dirty" || exit 1
+    lock() {
+        mkdir -- "$lock" 2>/dev/null && return 0
+        # A saver killed mid-way leaves the lock behind: treat it as stale after 120s.
+        [ $(($(now) - $(mtime "$lock"))) -gt 120 ] || return 1
+        rmdir -- "$lock" 2>/dev/null
+        mkdir -- "$lock" 2>/dev/null
+    }
+    while lock; do
+        trap 'rmdir -- "$lock" 2>/dev/null' EXIT
+        while [ -e "$dirty" ]; do
+            sleep "$debounce"
+            touch -- "$lock" 2>/dev/null    # still alive
+            [ -e "$dirty" ] || break
+            # Only save when no call came in during the sleep (end of the burst).
+            [ $(($(now) - $(mtime "$dirty"))) -ge "$debounce" ] || continue
+            rm -f -- "$dirty"
+            save_now
+        done
+        rmdir -- "$lock" 2>/dev/null
+        trap - EXIT
+        [ -e "$dirty" ] || break    # a call arrived after the last save while we held the lock
+    done
+    exit 0
+}
+
+# --- Restore --------------------------------------------------------------------------
+warn() {
+    if [ "$auto" -eq 1 ]; then
+        ensure_dir
+        echo "$(date '+%F %T') $1" >>"$logfile"
+    else
+        echo "dev-persist: $1" >&2
+    fi
+}
+
+# Run a tmux command; in dry-run mode just print it.
+t() {
+    if [ "$dryrun" -eq 1 ]; then { printf 'tmux'; printf ' %q' "$@"; printf '\n'; } >&3; return 0; fi
+    tmux "$@"
+}
+
+# socket_free SOCK: 0 if nothing answers on SOCK (a leftover file is removed).
+socket_free() {
+    local out
+    [ -e "$1" ] || return 0
+    out=$(timeout 2 nvim --clean --headless --server "$1" --remote-expr 1 2>&1)
+    if [ "$out" = 1 ]; then return 1; fi
+    [ -S "$1" ] && rm -f -- "$1"
+    return 0
+}
+
+# wait_for_prompt PANE: wait (<= 3s) until the shell printed something (see bin/dev).
+wait_for_prompt() {
+    local i
+    for ((i = 0; i < 30; i++)); do
+        tmux capture-pane -p -t "$1" 2>/dev/null | grep -q '[^[:space:]]' && return 0
+        sleep 0.1
+    done
+    return 0
+}
+
+agent_restore_cmd() {    # saved argv -> command to type, or empty
+    local saved=$1 first
+    if [ -n "${DEV_AGENT_RESTORE_CMD+set}" ]; then printf '%s\n' "$DEV_AGENT_RESTORE_CMD"; return; fi
+    [ -n "${DEV_AGENT_CMD+set}" ] && [ -z "$DEV_AGENT_CMD" ] && return
+    [ -n "$saved" ] || return
+    first=${saved%% *}
+    first=${first##*/}
+    if [ "$first" = claude ]; then echo "claude --continue"; else printf '%s\n' "$saved"; fi
+}
+
+do_restore() {
+    local src=${file_arg:-$state} line s n=0 i j k
+    if [ "$auto" -eq 1 ]; then
+        persist_off && exit 0
+        [ -z "$(tmux show-options -gqv @dev_persist_restored 2>/dev/null)" ] || exit 0
+        tmux set-option -g @dev_persist_restored 1 2>/dev/null
+        [ "${DEV_PERSIST_NO_RESTORE:-}" = 1 ] && exit 0
+    fi
+    if [ ! -s "$src" ]; then
+        [ -n "$file_arg" ] && die "no such snapshot: $src"
+        [ "$quiet" -eq 1 ] || echo "dev-persist: nothing to restore ($src missing)"
+        exit 0
+    fi
+    IFS= read -r line <"$src"
+    split "$line"
+    if [ "${F[0]}" != "#dev-persist" ] || [ "${F[1]:-}" != "$FORMAT_VERSION" ]; then
+        warn "$src: unknown snapshot format"
+        [ "$auto" -eq 1 ] && exit 0
+        exit 1
+    fi
+
+    # Parse.
+    local -a sess=() wins=() panes=()
+    local -A sopts=() senv=()
+    while IFS= read -r line; do
+        case "$line" in
+            S"$TAB"*) sess+=("${line#S"$TAB"}") ;;
+            O"$TAB"*) split "$line"; sopts[${F[1]}]+="${F[2]}$TAB${F[3]}$NL" ;;
+            E"$TAB"*) split "$line"; senv[${F[1]}]+="${F[2]}=${line#*"$TAB"*"$TAB"*"$TAB"}$NL" ;;
+            W"$TAB"*) wins+=("$line") ;;
+            P"$TAB"*) panes+=("$line") ;;
+        esac
+    done < <(tail -n +2 -- "$src")
+
+    local -a typed=()    # "PANE<TAB>COMMAND" to type once all sessions exist
+    for s in "${sess[@]}"; do
+        if [ ${#only[@]} -gt 0 ]; then
+            local hit=0 o
+            for o in "${only[@]}"; do [ "$o" = "$s" ] && hit=1; done
+            [ $hit -eq 1 ] || continue
+        fi
+        if tmux has-session -t "=$s" 2>/dev/null; then continue; fi
+
+        local -a envargs=() wl=()
+        local kv first_w="" active_w="" created=0 sw sh
+        while IFS= read -r kv; do [ -n "$kv" ] && envargs+=(-e "$kv"); done <<<"${senv[$s]:-}"
+        for line in "${wins[@]}"; do split "$line"; [ "${F[1]}" = "$s" ] && wl+=("$line"); done
+        [ ${#wl[@]} -gt 0 ] || continue
+
+        for line in "${wl[@]}"; do
+            split "$line"
+            local widx=${F[2]} autoren=${F[3]} wact=${F[4]} zoom=${F[5]} ww=${F[6]} wh=${F[7]}
+            local layout=${F[8]} wname=${F[9]}
+            local -a pl=()
+            for k in "${panes[@]}"; do
+                split "$k"
+                [ "${F[1]}" = "$s" ] && [ "${F[2]}" = "$widx" ] && pl+=("$k")
+            done
+            [ ${#pl[@]} -gt 0 ] || continue
+            split "${pl[0]}"
+            local cwd=${F[9]}
+            [ -d "$cwd" ] || cwd=$HOME
+            local out new_idx pid first_pid active_pid="" last
+            if [ $created -eq 0 ]; then
+                sw=$ww sh=$wh
+                out=$(t new-session -d -s "$s" -c "$cwd" -x "$ww" -y "$wh" ${envargs[@]+"${envargs[@]}"} \
+                    -P -F "#{window_index}${TAB}#{pane_id}") || { warn "cannot create session $s"; continue 2; }
+                [ "$dryrun" -eq 1 ] && out="$widx$TAB%new"
+                new_idx=${out%%"$TAB"*} first_pid=${out#*"$TAB"}
+                if [ "$new_idx" != "$widx" ]; then
+                    t move-window -s "=$s:$new_idx" -t "=$s:$widx" || warn "$s: cannot move window to index $widx"
+                fi
+                created=1
+                # @dev_* session options; pane ids are re-derived from the pane roles below.
+                while IFS="$TAB" read -r k kv; do
+                    [ -n "$k" ] || continue
+                    [[ $k == @dev_*_pane ]] && continue
+                    t set-option -t "=$s:" "$k" "$kv"
+                done <<<"${sopts[$s]:-}"
+            else
+                # Detached windows get the session's default-size: make it this window's.
+                t set-option -t "=$s:" default-size "${ww}x$wh"
+                first_pid=$(t new-window -d -t "=$s:$widx" -c "$cwd" -P -F '#{pane_id}') \
+                    || { warn "$s: cannot create window $widx"; continue; }
+                [ "$dryrun" -eq 1 ] && first_pid=%new
+            fi
+            [ -n "$first_w" ] || first_w=$first_pid
+            [ "$wact" = 1 ] && active_w=$first_pid
+            local -a pids=("$first_pid")
+            last=$first_pid
+            for ((j = 1; j < ${#pl[@]}; j++)); do
+                split "${pl[j]}"
+                cwd=${F[9]}
+                [ -d "$cwd" ] || cwd=$HOME
+                if ! pid=$(t split-window -d -t "$last" -c "$cwd" -P -F '#{pane_id}' 2>/dev/null); then
+                    t select-layout -t "$first_pid" tiled 2>/dev/null
+                    pid=$(t split-window -d -t "$last" -c "$cwd" -P -F '#{pane_id}') \
+                        || { warn "$s:$widx: cannot create pane $((j + 1))"; break; }
+                fi
+                [ "$dryrun" -eq 1 ] && pid=%new
+                pids+=("$pid")
+                last=$pid
+            done
+            if [ -n "$layout" ] && ! t select-layout -t "$first_pid" "$layout" 2>/dev/null; then
+                warn "$s:$widx: saved layout not accepted by this tmux; using tiled"
+                t select-layout -t "$first_pid" tiled 2>/dev/null
+            fi
+            [ "$autoren" = 0 ] && t rename-window -t "$first_pid" "$wname"
+
+            for ((j = 0; j < ${#pids[@]}; j++)); do
+                split "${pl[j]}"
+                local pact=${F[4]} role=${F[5]} kind=${F[6]} pcmd=${F[7]} penv=${F[8]} pcwd=${F[9]} p=${pids[j]}
+                [ -d "$pcwd" ] || pcwd=$HOME
+                [ "$pact" = 1 ] && active_pid=$p
+                if [ -n "$role" ]; then
+                    t set-option -p -t "$p" @dev_role "$role"
+                    case "$role" in
+                        shell) ;;
+                        editor) t set-option -t "=$s:" @dev_nvim_pane "$p" ;;
+                        *) t set-option -t "=$s:" "@dev_${role}_pane" "$p" ;;
+                    esac
+                fi
+                case "$kind" in
+                    dnvim)
+                        local sock=$pcmd
+                        if [ -z "$sock" ]; then
+                            if [ "$role" = editor ]; then k=@dev_nvim_socket; else k=@dev_${role}_socket; fi
+                            sock=$(printf '%s' "${sopts[$s]:-}" | awk -F '\t' -v k="$k" '$1 == k { print $2; exit }')
+                        fi
+                        [ -n "$sock" ] || { warn "$s: no socket saved for the $role nvim"; continue; }
+                        if [ "$dryrun" -eq 0 ] && ! socket_free "$sock"; then
+                            warn "$s: an nvim already answers on $sock; not starting another"
+                            continue
+                        fi
+                        local -a pe=(-e "DEV_NVIM_ROLE=$role" -e DEV_PERSIST_RESTORED=1)
+                        if [ -n "$penv" ]; then
+                            while IFS= read -r -d "$US" kv; do [ -n "$kv" ] && pe+=(-e "$kv"); done <<<"$penv$US"
+                            t set-option -p -t "$p" @dev_env "${penv//"$US"/"$NL"}"
+                        fi
+                        t respawn-pane -k -t "$p" -c "$pcwd" "${pe[@]}" nvim --listen "$sock" \
+                            || warn "$s: cannot start nvim in $p"
+                        ;;
+                    agent)
+                        kv=$(agent_restore_cmd "$pcmd")
+                        [ -n "$kv" ] && typed+=("$p$TAB$kv")
+                        ;;
+                    nvim)
+                        [[ $pcmd =~ --listen\ ([^ ]+) ]] && [ "$dryrun" -eq 0 ] \
+                            && { eval "socket_free ${BASH_REMATCH[1]}" || continue; }
+                        typed+=("$p$TAB$pcmd")
+                        ;;
+                esac
+            done
+            [ -n "$active_pid" ] && t select-pane -t "$active_pid"
+            [ "$zoom" = 1 ] && [ -n "$active_pid" ] && t resize-pane -Z -t "$active_pid"
+        done
+        [ -n "$active_w" ] && t select-window -t "$active_w"
+        # new-session -x/-y set the session's default-size; give it back to the global one.
+        t set-option -u -t "=$s:" default-size 2>/dev/null
+        n=$((n + 1))
+    done
+
+    for ((i = 0; i < ${#typed[@]}; i++)); do
+        local p=${typed[i]%%"$TAB"*} c=${typed[i]#*"$TAB"}
+        [ "$dryrun" -eq 1 ] || wait_for_prompt "$p"
+        t send-keys -t "$p" -l "$c"
+        t send-keys -t "$p" Enter
+    done
+    [ "$quiet" -eq 1 ] || echo "dev-persist: restored $n session(s) from $src"
+    exit 0
+}
+
+# --- Status / clear -----------------------------------------------------------------
+do_status() {
+    if [ ! -e "$state" ]; then echo "dev-persist: no snapshot ($state)"; exit 0; fi
+    local age=$(($(now) - $(mtime "$state")))
+    echo "snapshot: $state (saved ${age}s ago)"
+    echo "sessions: $(session_names "$state" | paste -sd ' ' -)"
+    [ -e "$state.prev" ] && echo "previous: $state.prev ($(session_names "$state.prev" | paste -sd ' ' -))"
+    persist_off && echo "(@dev_persist is off: not saving, no automatic restore)"
+    exit 0
+}
+
+do_clear() {
+    [ -e "$state" ] || { echo "dev-persist: nothing to clear"; exit 0; }
+    mv -f -- "$state" "$state.prev" || exit 1
+    echo "dev-persist: moved $state to $state.prev (restore it with: dev-persist restore --file $state.prev)"
+    exit 0
+}
+
+case "$cmd" in
+    save) do_save ;;
+    restore) exec 3>&1; do_restore ;;
+    status) do_status ;;
+    clear) do_clear ;;
+esac
