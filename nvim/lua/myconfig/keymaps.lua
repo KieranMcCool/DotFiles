@@ -1,6 +1,6 @@
 -- Global keymaps. LSP maps are buffer-local (see myconfig.lsp).
--- Reserved for later tickets, do not map here: <leader>D / <leader>G / <leader>S
--- (popup mirrors), F12 (tmux nested toggle), <C-h>/<C-j>/<C-k>/<C-l>
+-- Reserved for later tickets, do not map here: <leader>G / <leader>S
+-- (popup mirrors, see "Popups" below), F12 (tmux nested toggle), <C-h>/<C-j>/<C-k>/<C-l>
 -- (vim-tmux-navigator, plugins/navigator.lua) and <C-\> (remote-send prefix).
 -- Debugger keys (F5, F6, F9-F11 and their Shift/Ctrl forms, <leader>d...) are defined in
 -- myconfig/dap.lua.
@@ -53,3 +53,8 @@ map("n", "<leader>tf", "<cmd>ToggleTerm direction=float<CR>", opts("Floating ter
 map("n", "<leader>th", "<cmd>ToggleTerm direction=horizontal<CR>", opts("Horizontal terminal"))
 map("n", "<leader>tv", "<cmd>ToggleTerm direction=vertical<CR>", opts("Vertical terminal"))
 map("n", "<leader>ts", "<cmd>split | terminal<CR>", opts("Terminal in split"))
+
+-- Popups mirroring tmux prefix+D/G/S (myconfig.popups: tmux popup inside tmux, float outside)
+map("n", "<leader>D", function()
+  require("myconfig.popups").open({ "dev-lazydocker" }, { title = "containers", env = { "DEV_CONTAINER_ENGINE" } })
+end, opts("Containers (lazydocker)"))

@@ -1,0 +1,14 @@
+# lazydocker config used by bin/dev-lazydocker (prefix+D / <leader>D) when the engine is podman.
+# The wrapper points lazydocker at this directory via CONFIG_DIR, so ~/.config/lazydocker/config.yml
+# is NOT read from the popup: customise this file (and ../docker/config.yml) instead.
+# lazydocker does not merge configs; keep the two files identical apart from the compose command.
+# Keys: https://github.com/jesseduffield/lazydocker/blob/master/docs/Config.md
+#
+# Known gap (accepted): under podman the compose Services panel may stay empty or partial.
+# lazydocker builds it from com.docker.compose.* container labels plus `<compose> config --services`,
+# which podman-compose does not reproduce faithfully. Containers, images, volumes and networks
+# work; manage compose projects from the containers panel (a compose action menu is ticket #22).
+# yaml-language-server: $schema=https://json.schemastore.org/lazydocker.json
+commandTemplates:
+  # `podman compose` (podman >= 4.7) delegates to docker-compose or podman-compose.
+  dockerCompose: podman compose

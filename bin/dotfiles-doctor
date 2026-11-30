@@ -557,6 +557,7 @@ container_section() {
             note "" "podman.socket: enabled, active ($sock_state: $sock)"
         else
             note "$C_YEL" "podman.socket: $enabled, $active ($sock_state)  ->  systemctl --user enable --now podman.socket"
+            note "$C_DIM" "  (prefix+D starts it for the login session if needed)"
             [[ "$explain" == "engine: podman"* ]] && WARNINGS=$((WARNINGS + 1))
         fi
     else
@@ -565,6 +566,7 @@ container_section() {
         else
             note "$C_YEL" "podman.socket: no systemd on this host ($sock_state)  ->  podman system service --time=0 unix://$sock &"
             [ "$IS_WSL" = 1 ] && note "$C_DIM" "  (WSL: or enable systemd with [boot] systemd=true in /etc/wsl.conf)"
+            note "$C_DIM" "  (prefix+D runs a temporary one while the popup is open)"
             [[ "$explain" == "engine: podman"* ]] && WARNINGS=$((WARNINGS + 1))
         fi
     fi

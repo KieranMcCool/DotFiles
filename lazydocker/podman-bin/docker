@@ -1,0 +1,6 @@
+#!/bin/sh
+# docker -> podman CLI shim, put first on PATH by bin/dev-lazydocker ONLY on podman, so the
+# commands lazydocker shells out to (`docker exec -it`, `docker attach`, ...) reach podman on
+# machines without a docker CLI. Deliberately outside bin/: install.sh must never link it into
+# ~/.bin, where it would shadow a real docker globally.
+exec podman "$@"

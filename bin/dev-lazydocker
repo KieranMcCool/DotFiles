@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# dev-lazydocker: lazydocker on whichever engine dev-container-engine picks (docker or podman).
+#
+# Usage: dev-lazydocker [LAZYDOCKER-ARGS...]     (--help: this text; `lazydocker --help` for its own)
+# Bound to prefix+D (tmux, via tmux-popup) and <leader>D (nvim); runs in the current directory, so
+# lazydocker picks up a compose project there.
+#
+# Engine: `dev-container-engine --env` decides (docker if its daemon answers, else podman). Force it
+# with DEV_CONTAINER_ENGINE=docker|podman. tmux popups get the tmux server's environment, not your
+# shell's, so for prefix+D put it in ~/.tmux.local.conf:  set-environment -g DEV_CONTAINER_ENGINE podman
+# (or live: tmux setenv -g DEV_CONTAINER_ENGINE podman). nvim's <leader>D forwards nvim's own value.
+#
+# Podman: lazydocker talks to the Docker API at DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock.
+# If that socket is missing it is started for you: `systemctl --user start podman.socket` (start, not
+# enable: it lasts until logout) when a systemd user manager is available, else a transient
+# `podman system service` that is stopped when this popup closes. Make it permanent with
+#   systemctl --user enable --now podman.socket
+# lazydocker shells out to `docker exec/attach/compose`; on podman a docker->podman shim
+# (lazydocker/podman-bin/docker in this repo) is put first on PATH unless `docker` is already
+# podman-docker.
+#
+# Config: CONFIG_DIR=<repo>/lazydocker/<engine> (config.yml there sets the compose command), so a
+# personal ~/.config/lazydocker/config.yml is ignored here: edit the repo files, or set
+# DEV_LAZYDOCKER_CONFIG_DIR to use another directory.
+#
+# WSL2: Docker Desktop needs WSL integration enabled for this distro (then docker is detected as on
+# Linux). Podman inside the distro works best with systemd ([boot] systemd=true in /etc/wsl.conf);
+# without it the transient `podman system service` fallback is used (XDG_RUNTIME_DIR must be a
+# writable dir). A Windows-side Podman Desktop machine is not auto-detected: export DOCKER_HOST
+# yourself and set DEV_CONTAINER_ENGINE=docker. Popups need tmux >= 3.2.
+#
+# Errors are printed and wait for a key (when on a terminal) so a popup does not vanish silently.
+# Exit: lazydocker's status; 1 lazydocker, engine or podman socket unavailable; 2 invalid
+#       DEV_CONTAINER_ENGINE.
+
+set -u
+
+SELF=$(readlink -f "$0")
+SELF_DIR=${SELF%/*}
+REPO=${SELF_DIR%/*}
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$SELF"; }
+
+if [ -x "$SELF_DIR/dotfiles-doctor" ]; then doctor=$SELF_DIR/dotfiles-doctor; else doctor=dotfiles-doctor; fi
+
+# Keep messages on screen inside a popup (display-popup -E closes as soon as we exit).
+pause() {
+    if [ -t 0 ] && [ -t 1 ]; then
+        printf '\nPress any key to close...' >&2
+        read -rsn1 _ || true
+        printf '\n' >&2
+    fi
+}
+
+fail() {
+    local code=$1 line
+    printf 'dev-lazydocker: %s\n' "$2" >&2
+    shift 2
+    for line in "$@"; do printf '  %s\n' "$line" >&2; done
+    printf "Run '%s' to check your container setup.\n" "$doctor" >&2
+    pause
+    exit "$code"
+}
+
+svc_pid=""
+cleanup() {
+    if [ -n "$svc_pid" ]; then
+        kill "$svc_pid" 2>/dev/null
+        wait "$svc_pid" 2>/dev/null
+    fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# wait_for_socket PATH TENTHS: poll until PATH is a socket (and, if set, $svc_pid is alive).
+wait_for_socket() {
+    local i=0
+    while [ "$i" -lt "$2" ]; do
+        [ -S "$1" ] && return 0
+        if [ -n "$svc_pid" ] && ! kill -0 "$svc_pid" 2>/dev/null; then return 1; fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    [ -S "$1" ]
+}
+
+# Make sure the podman API socket behind $DOCKER_HOST exists (see header).
+ensure_podman_socket() {
+    local sock=${DOCKER_HOST#unix://}
+    [ -S "$sock" ] && return 0
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 &&
+        systemctl --user show-environment >/dev/null 2>&1; then
+        echo "dev-lazydocker: starting podman.socket for this login session..." >&2
+        if systemctl --user start podman.socket >/dev/null 2>&1 && wait_for_socket "$sock" 30; then
+            return 0
+        fi
+    fi
+    echo "dev-lazydocker: starting a temporary 'podman system service' (stops when this closes)..." >&2
+    mkdir -p "${sock%/*}" 2>/dev/null
+    podman system service --time=0 "unix://$sock" </dev/null >/dev/null 2>&1 &
+    svc_pid=$!
+    wait_for_socket "$sock" 50 && return 0
+    cleanup
+    svc_pid=""
+    return 1
+}
+
+case "${1:-}" in
+    --help) usage; exit 0 ;;
+esac
+
+command -v lazydocker >/dev/null 2>&1 || fail 1 "lazydocker is not installed."
+
+if [ -x "$SELF_DIR/dev-container-engine" ]; then
+    helper=$SELF_DIR/dev-container-engine
+elif command -v dev-container-engine >/dev/null 2>&1; then
+    helper=dev-container-engine
+else
+    fail 1 "dev-container-engine not found (expected next to this script or on PATH)."
+fi
+
+out=$("$helper" --env 2>&1)
+rc=$?
+case $rc in
+    0) ;;
+    2) fail 2 "${out#dev-container-engine: }" ;;
+    *) fail 1 "no container engine available: ${out#dev-container-engine: }" ;;
+esac
+# On success stdout holds only `export NAME=<%q value>` lines; evaluate just those.
+while IFS= read -r line; do
+    case $line in "export "*) eval "$line" ;; esac
+done <<<"$out"
+case "${DEV_CONTAINER_ENGINE:-}" in
+    docker|podman) ;;
+    *) fail 1 "unexpected output from $helper --env: $out" ;;
+esac
+
+if [ "${DEV_CONTAINER_ENGINE:-}" = podman ]; then
+    ensure_podman_socket || fail 1 \
+        "podman API socket ${DOCKER_HOST#unix://} is not available and could not be started." \
+        "Fix: systemctl --user enable --now podman.socket" \
+        "  or (no systemd): podman system service --time=0 $DOCKER_HOST &"
+    if [ -x "$REPO/lazydocker/podman-bin/docker" ] &&
+        ! { command -v docker >/dev/null 2>&1 && timeout 3 docker --version 2>&1 | grep -qi podman; }; then
+        PATH=$REPO/lazydocker/podman-bin:$PATH
+        export PATH
+    fi
+fi
+
+if [ -n "${DEV_LAZYDOCKER_CONFIG_DIR:-}" ]; then
+    export CONFIG_DIR=$DEV_LAZYDOCKER_CONFIG_DIR
+elif [ -d "$REPO/lazydocker/$DEV_CONTAINER_ENGINE" ]; then
+    export CONFIG_DIR=$REPO/lazydocker/$DEV_CONTAINER_ENGINE
+fi
+
+# Run as a child (not exec) so the cleanup trap can stop a transient podman service.
+lazydocker "$@"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "dev-lazydocker: lazydocker exited with status $rc" >&2
+    pause
+fi
+exit "$rc"
