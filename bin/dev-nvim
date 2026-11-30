@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # dev-nvim: reach (or start) the main nvim of a `dev` tmux session and open files / run commands in it.
 #
-# Usage: dev-nvim [-s SESSION] [--no-focus] [FILE[:LINE[:COL]] ...]
-#        dev-nvim [-s SESSION] --start | --socket | --cmd EXCMD [--no-focus]
+# Usage: dev-nvim [-s SESSION] [--role ROLE] [-d DIR] [-e NAME=VALUE]... [--no-focus] [FILE[:LINE[:COL]] ...]
+#        dev-nvim [-s SESSION] [--role ROLE] ... --start | --socket | --cmd EXCMD
 #   (no action)   ensure the session's main nvim runs, open FILEs in it (the last one gets
 #                 LINE/COL) and switch tmux to its window
 #   --start       ensure it runs and print its socket path (does not switch windows)
@@ -11,6 +11,14 @@
 #   --cmd EXCMD   ensure it runs and execute EXCMD in it, e.g. --cmd "DiffviewOpen -- src/a.c"
 #   --no-focus    don't switch tmux to the editor window
 #   -s SESSION    tmux session (default: the current tmux session, else $DEV_SESSION)
+#   --role ROLE   which of the session's nvim instances (default: editor = the main nvim).
+#                 Any other role ([a-z][a-z0-9]*, e.g. `sql` used by dev-sql) is a separate
+#                 nvim in its own window named ROLE, socket nvim-<session>-ROLE.sock, session
+#                 options @dev_ROLE_pane / @dev_ROLE_socket. nvim gets $DEV_NVIM_ROLE=ROLE.
+#   -d DIR        working directory if nvim has to be started (default: the session's
+#                 @dev_root, else the session's current pane path)
+#   -e NAME=VALUE environment for nvim if it has to be started (repeatable; tmux windows
+#                 otherwise get the tmux server's environment, not the caller's)
 #
 # The main nvim runs as the only command of the session's "editor" window (window 2 when
 # created by `dev`), started as `nvim --listen SOCKET`; quitting it closes that window and
@@ -18,7 +26,7 @@
 # paths are relative to the caller's cwd, not nvim's. Files open in the last-used normal
 # window (never in a file tree, terminal, help or floating window).
 #
-# Socket: $XDG_RUNTIME_DIR/nvim-<session>.sock (session name with chars outside
+# Socket: $XDG_RUNTIME_DIR/nvim-<session>[-<role>].sock (session name with chars outside
 # [A-Za-z0-9_-] replaced by _). This script is the only place that knows the convention;
 # other tools must call `dev-nvim --socket` / `--start` instead of rebuilding the path.
 #   - The socket chosen at creation is stored in the session option @dev_nvim_socket and
@@ -28,9 +36,13 @@
 #   - A leftover socket file (nvim crashed / was killed) is removed only when connecting
 #     to it is refused. A socket that accepts but does not answer (nvim busy, e.g. at a
 #     prompt) is never deleted: dev-nvim reports it and exits 1.
+#   - Concurrent calls (double key presses) start at most one nvim per session and role:
+#     starting is serialized with flock (when available) and a call that finds the
+#     recorded nvim pane still starting up waits for it instead of starting another.
 #
 # tmux hooks set on the session (for popups / other tools): option @dev_nvim_pane (pane id
-# of main nvim), @dev_nvim_socket, and pane option @dev_role=editor on that pane.
+# of main nvim), @dev_nvim_socket, and pane option @dev_role=editor on that pane (for other
+# roles: @dev_ROLE_pane, @dev_ROLE_socket, @dev_role=ROLE).
 #
 # WSL2 / portability: if XDG_RUNTIME_DIR is unset, missing or not writable (WSL2 without
 # systemd, containers), sockets go in ${TMPDIR:-/tmp}/nvim-dev-<uid>/ (mode 700, must be
@@ -44,11 +56,20 @@ set -u
 usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
 die() { echo "dev-nvim: $1" >&2; exit "${2:-1}"; }
 
-session="" action=open focus=1 excmd=""
-files=()
+session="" action=open focus=1 excmd="" role=editor startdir=""
+files=() envs=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -s) [ $# -ge 2 ] || { usage >&2; exit 2; }; session=$2; shift 2 ;;
+        --role) [ $# -ge 2 ] || { usage >&2; exit 2; }; role=$2; shift 2 ;;
+        -d) [ $# -ge 2 ] || { usage >&2; exit 2; }; startdir=$2; shift 2 ;;
+        -e)
+            [ $# -ge 2 ] || { usage >&2; exit 2; }
+            case "$2" in
+                [A-Za-z_]*=*) ;;
+                *) echo "dev-nvim: -e expects NAME=VALUE, got '$2'" >&2; exit 2 ;;
+            esac
+            envs+=("$2"); shift 2 ;;
         --start) action=start; focus=0; shift ;;
         --socket) action=socket; focus=0; shift ;;
         --cmd) [ $# -ge 2 ] || { usage >&2; exit 2; }; action=cmd; excmd=$2; shift 2 ;;
@@ -62,6 +83,17 @@ done
 if [ "$action" != open ] && [ ${#files[@]} -gt 0 ]; then
     echo "dev-nvim: FILE arguments cannot be combined with --start/--socket/--cmd" >&2
     exit 2
+fi
+[[ $role =~ ^[a-z][a-z0-9]*$ ]] || { echo "dev-nvim: bad role '$role' (want [a-z][a-z0-9]*)" >&2; exit 2; }
+if [ -n "$startdir" ] && [ ! -d "$startdir" ]; then
+    echo "dev-nvim: -d $startdir is not a directory" >&2
+    exit 2
+fi
+# Per-role names: the main nvim keeps the historical ones.
+if [ "$role" = editor ]; then
+    opt_sock=@dev_nvim_socket opt_pane=@dev_nvim_pane suffix=""
+else
+    opt_sock=@dev_${role}_socket opt_pane=@dev_${role}_pane suffix=-$role
 fi
 
 # --- Session ------------------------------------------------------------------------
@@ -93,7 +125,7 @@ socket_dir() {
 compute_socket() {
     local LC_ALL=C dir name path
     dir=$(socket_dir) || exit 1
-    name=${session//[^A-Za-z0-9_-]/_}
+    name=${session//[^A-Za-z0-9_-]/_}$suffix
     path="$dir/nvim-$name.sock"
     if [ ${#path} -gt 100 ]; then
         name="${name:0:32}-$(printf '%s' "$name" | cksum | cut -d' ' -f1)"
@@ -106,7 +138,7 @@ compute_socket() {
 
 sock=""
 if [ "$action" != socket ] || session_exists; then
-    sock=$(sopt @dev_nvim_socket)
+    sock=$(sopt "$opt_sock")
 fi
 [ -n "$sock" ] || sock=$(compute_socket) || exit 1
 
@@ -133,37 +165,58 @@ probe() {
 
 pane_alive() { [ -n "$(tmux display-message -p -t "$1" '#{pane_id}' 2>/dev/null)" ]; }
 
+# wait_up PANE: wait (<= 15s; first runs install plugins) until nvim in PANE answers.
+wait_up() {
+    local i
+    for ((i = 0; i < 150; i++)); do
+        probe && return 0
+        pane_alive "$1" || die "nvim exited during startup; run 'nvim --listen $sock' to see why"
+        sleep 0.1
+    done
+    echo "dev-nvim: nvim did not answer on $sock within 15s; its window shows:" >&2
+    tmux capture-pane -p -t "$1" 2>/dev/null | grep -v '^\s*$' | tail -n 10 >&2
+    exit 1
+}
+
 ensure() {
-    local state root pane i
+    local state root pane kv
     probe; state=$?
     [ $state -eq 0 ] && return 0
+    # Serialize starting (released when this script exits). Lock = the socket's directory.
+    if command -v flock >/dev/null 2>&1 && exec 9<"$(dirname -- "$sock")"; then
+        flock -w 30 9 || die "timed out waiting for another dev-nvim to start nvim"
+        probe; state=$?
+        [ $state -eq 0 ] && return 0
+    fi
     if [ $state -eq 2 ]; then
         die "nvim at $sock is not answering (busy, e.g. a 'Press ENTER' prompt: answer it and retry); not starting another one"
+    fi
+    # Recorded pane still running nvim (started by a concurrent call, socket not up yet).
+    pane=$(sopt "$opt_pane")
+    if [ -n "$pane" ] && [ "$(tmux display-message -p -t "$pane" \
+            '#{pane_dead}#{pane_current_command}' 2>/dev/null)" = 0nvim ]; then
+        wait_up "$pane"
+        return 0
     fi
     if [ -e "$sock" ] || [ -L "$sock" ]; then
         [ -S "$sock" ] || die "$sock exists and is not a socket; remove it yourself"
         rm -f "$sock" || die "cannot remove stale socket $sock"
     fi
     session_exists || die "no tmux session '$session'; run: dev"
-    root=$(sopt @dev_root)
+    root=$startdir
+    [ -n "$root" ] || root=$(sopt @dev_root)
     [ -n "$root" ] && [ -d "$root" ] \
         || root=$(tmux display-message -p -t "=$session:" '#{pane_current_path}' 2>/dev/null)
     [ -n "$root" ] && [ -d "$root" ] || root=$PWD
+    local eargs=(-e "DEV_NVIM_ROLE=$role")
+    for kv in ${envs[@]+"${envs[@]}"}; do eargs+=(-e "$kv"); done
     # Several arguments: tmux execs nvim directly (no shell quoting involved).
-    pane=$(tmux new-window -d -P -F '#{pane_id}' -t "=$session:" -n editor -c "$root" \
-        nvim --listen "$sock") || die "tmux new-window failed"
-    tmux set-option -t "=$session:" @dev_nvim_pane "$pane" \; \
-        set-option -t "=$session:" @dev_nvim_socket "$sock" \; \
-        set-option -p -t "$pane" @dev_role editor 2>/dev/null
-    # First runs (lazy.nvim installing plugins) can be slow.
-    for ((i = 0; i < 150; i++)); do
-        probe && return 0
-        pane_alive "$pane" || die "nvim exited during startup; run 'nvim --listen $sock' to see why"
-        sleep 0.1
-    done
-    echo "dev-nvim: nvim did not answer on $sock within 15s; its window shows:" >&2
-    tmux capture-pane -p -t "$pane" 2>/dev/null | grep -v '^\s*$' | tail -n 10 >&2
-    exit 1
+    pane=$(tmux new-window -d -P -F '#{pane_id}' -t "=$session:" -n "$role" -c "$root" \
+        "${eargs[@]}" nvim --listen "$sock") || die "tmux new-window failed"
+    tmux set-option -t "=$session:" "$opt_pane" "$pane" \; \
+        set-option -t "=$session:" "$opt_sock" "$sock" \; \
+        set-option -p -t "$pane" @dev_role "$role" 2>/dev/null
+    wait_up "$pane"
 }
 
 # vq STR: STR as a vimscript single-quoted string literal.
@@ -204,11 +257,11 @@ abspath() {
 
 focus_editor() {
     local pane cur client
-    pane=$(sopt @dev_nvim_pane)
+    pane=$(sopt "$opt_pane")
     pane_alive "${pane:-none}" || pane=$(tmux list-panes -s -t "=$session:" \
-        -F '#{@dev_role} #{pane_id}' 2>/dev/null | awk '$1 == "editor" { print $2; exit }')
+        -F '#{@dev_role} #{pane_id}' 2>/dev/null | awk -v r="$role" '$1 == r { print $2; exit }')
     [ -n "$pane" ] || pane=$(tmux list-windows -t "=$session:" -F '#{window_name} #{pane_id}' \
-        2>/dev/null | awk '$1 == "editor" { print $2; exit }')
+        2>/dev/null | awk -v r="$role" '$1 == r { print $2; exit }')
     [ -n "$pane" ] || return 0
     tmux select-window -t "$pane" \; select-pane -t "$pane" 2>/dev/null
     # Called from a pane of another session: move the client showing that pane (the most
@@ -225,6 +278,7 @@ focus_editor() {
 }
 
 ensure
+exec 9<&-    # drop the start lock (if taken)
 
 rc=0
 case "$action" in

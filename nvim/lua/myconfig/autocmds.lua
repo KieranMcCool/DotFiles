@@ -10,6 +10,11 @@ vim.api.nvim_create_autocmd("VimEnter", {
     if #vim.api.nvim_list_uis() == 0 then
       return
     end
+    -- Tool instances started by `dev-nvim --role X` (e.g. the SQL nvim) get no tree.
+    local role = vim.env.DEV_NVIM_ROLE
+    if role and role ~= "" and role ~= "editor" then
+      return
+    end
 
     local directory = vim.fn.isdirectory(data.file) == 1
     local no_name = data.file == "" and vim.bo[data.buf].buftype == ""

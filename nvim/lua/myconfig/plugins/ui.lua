@@ -6,6 +6,22 @@ return {
     dependencies = { "nvim-tree/nvim-web-devicons" },
     opts = {
       options = { theme = "catppuccin-nvim" },
+      sections = {
+        lualine_x = {
+          -- SQL buffers: the connection a query will run against (myconfig.sql).
+          {
+            function()
+              return require("myconfig.sql").statusline()
+            end,
+            cond = function()
+              return require("myconfig.sql").statusline_cond()
+            end,
+          },
+          "encoding",
+          "fileformat",
+          "filetype",
+        },
+      },
     },
   },
 

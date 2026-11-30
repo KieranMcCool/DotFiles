@@ -3,3 +3,4 @@ bash/.bashrc_private
 zsh/.zshrc_private
 claude/skills/synced/*
 lazydocker/*/development.log
+sql/connections_private.lua

@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# dev-sql: new SQL scratch query, opened in the tmux session's SQL nvim (window `sql`).
+#
+# Usage: dev-sql [-d DIR | -r NAME] [-s SESSION] [--new | --socket] [--notify] [-h|--help]
+#   (default)  create a new scratch query for DIR's repo and open it in a new tab of the
+#              session's SQL nvim (window `sql`, started on demand) and switch to that window.
+#              Outside tmux: run nvim on the new file in this terminal.
+#   --new      only create the file and print its absolute path (no tmux / nvim)
+#   --socket   print the session's SQL nvim socket path (creates nothing)
+#   --notify   also show errors with `tmux display-message` (for key bindings)
+#   -d DIR     project dir (default: the invoking tmux pane's path, else $PWD)
+#   -r NAME    put the query in scratch folder NAME instead of detecting DIR's repo
+#   -s SESSION tmux session (default: the session of $TMUX_PANE)
+#
+# Files: $SQL_SCRATCH_DIR/<repo>/<yyyymmdd-hhmmss>_Query.sql (local time), where
+# SQL_SCRATCH_DIR defaults to ~/Documents/sql-scratch (created if missing). <repo> is the
+# git repository's name (all worktrees of a repo share one folder; characters outside
+# [A-Za-z0-9._-] become _); outside a repo it is `_no-repo`. Two presses in the same
+# second wait for the next second, so every query keeps the exact name format.
+#
+# The SQL nvim is `dev-nvim --role sql`: socket $XDG_RUNTIME_DIR/nvim-<session>-sql.sock
+# (same fallback dir / length rules as the main nvim), session options @dev_sql_pane and
+# @dev_sql_socket. Quitting it closes the window; the next call starts a new one in DIR.
+# In nvim (myconfig.sql): <leader>S new query, <leader>qr run buffer/selection,
+# <leader>qc choose connection, <leader>qf / <leader>qg find / grep past queries.
+#
+# WSL2: ~/Documents usually doesn't exist in the Linux home (it is created). To share the
+# queries with Windows set SQL_SCRATCH_DIR=/mnt/c/Users/<you>/Documents/sql-scratch (slower
+# filesystem, fine for small files); sockets always stay on the Linux filesystem.
+#
+# Exit: 0 ok, 1 runtime error (cannot create the file / reach nvim), 2 usage error or bad DIR.
+
+set -u
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
+
+notify=0
+err() {
+    echo "dev-sql: $1" >&2
+    [ "$notify" -eq 1 ] && [ -n "${TMUX:-}" ] \
+        && tmux display-message ${TMUX_PANE:+-t "$TMUX_PANE"} -d 5000 "dev-sql: $1" 2>/dev/null
+    return 0
+}
+die() { err "$1"; exit "${2:-1}"; }
+
+dir="" folder="" session="" action=open
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -d) [ $# -ge 2 ] || { usage >&2; exit 2; }; dir=$2; shift 2 ;;
+        -r) [ $# -ge 2 ] || { usage >&2; exit 2; }; folder=$2; shift 2 ;;
+        -s) [ $# -ge 2 ] || { usage >&2; exit 2; }; session=$2; shift 2 ;;
+        --new) action=new; shift ;;
+        --socket) action=socket; shift ;;
+        --notify) notify=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "dev-sql: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+if [ -z "$dir" ]; then
+    [ -n "${TMUX:-}" ] \
+        && dir=$(tmux display-message -p ${TMUX_PANE:+-t "$TMUX_PANE"} '#{pane_current_path}' 2>/dev/null)
+    [ -n "$dir" ] || dir=$PWD
+fi
+[ -d "$dir" ] || die "not a directory: $dir" 2
+
+# The matching dev-nvim: next to this script (bin/ of the dotfiles), else on PATH.
+devnvim() {
+    local self d
+    self=$(readlink -f -- "$0" 2>/dev/null) || self=$0
+    d=$(dirname -- "$self")
+    if [ -x "$d/dev-nvim" ]; then "$d/dev-nvim" "$@"
+    elif command -v dev-nvim >/dev/null 2>&1; then dev-nvim "$@"
+    elif [ -x "$HOME/.bin/dev-nvim" ]; then "$HOME/.bin/dev-nvim" "$@"
+    else err "dev-nvim not found (run ./install.sh install)"; return 1
+    fi
+}
+
+if [ -z "$session" ] && [ -n "${TMUX:-}" ]; then
+    session=$(tmux display-message -p ${TMUX_PANE:+-t "$TMUX_PANE"} '#{session_name}' 2>/dev/null)
+fi
+
+if [ "$action" = socket ]; then
+    [ -n "$session" ] || die "not in tmux: pass -s SESSION" 2
+    devnvim -s "$session" --role sql --socket
+    exit
+fi
+
+# --- Scratch file --------------------------------------------------------------------
+sanitize() {
+    local LC_ALL=C s=${1//[^A-Za-z0-9._-]/_}
+    [ "${s:0:1}" != . ] || s=_${s:1}
+    printf '%s\n' "${s:-_no-repo}"
+}
+
+repo_name() {
+    local common top
+    if common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+            && [ -n "$common" ]; then
+        case "$common" in
+            */.git) basename -- "$(dirname -- "$common")"; return ;;
+            *.git) basename -- "$common" .git; return ;;
+        esac
+    fi
+    top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ] \
+        && { basename -- "$top"; return; }
+    [ -n "$common" ] && { basename -- "$common"; return; }    # bare repo without .git suffix
+    return 1
+}
+
+if [ -n "$folder" ]; then
+    folder=$(sanitize "$folder")
+elif name=$(repo_name "$dir"); then
+    folder=$(sanitize "$name")
+else
+    folder=_no-repo
+fi
+
+root=${SQL_SCRATCH_DIR:-${HOME:?}/Documents/sql-scratch}
+root=${root%/}
+target="$root/$folder"
+mkdir -p -- "$target" 2>/dev/null || die "cannot create $target"
+target=$(cd -- "$target" && pwd -P) || die "cannot enter $target"
+
+# noclobber: concurrent calls can't claim the same name; same second -> wait for the next.
+file=""
+set -o noclobber
+for ((i = 0; i < 50; i++)); do    # <= 10s
+    f="$target/$(date +%Y%m%d-%H%M%S)_Query.sql"
+    if { : > "$f"; } 2>/dev/null; then file=$f; break; fi
+    [ -e "$f" ] || die "cannot create $f"
+    sleep 0.2
+done
+set +o noclobber
+[ -n "$file" ] || die "no free file name in $target"
+
+if [ "$action" = new ]; then
+    printf '%s\n' "$file"
+    exit 0
+fi
+
+# --- Open it -------------------------------------------------------------------------
+if [ -z "${TMUX:-}" ] && [ -z "$session" ]; then
+    cd -- "$dir" || exit 1
+    exec nvim "$file"
+fi
+[ -n "$session" ] || die "cannot determine the tmux session; pass -s SESSION" 2
+
+# The SQL nvim is a tmux window: it gets the tmux server's environment, so pass ours.
+envs=(-e "SQL_SCRATCH_DIR=$root")
+[ -z "${SQL_CONNECTIONS_FILE:-}" ] || envs+=(-e "SQL_CONNECTIONS_FILE=$SQL_CONNECTIONS_FILE")
+
+case "$file" in *']]'*) die "unsupported file name: $file" ;; esac
+if ! out=$(devnvim -s "$session" --role sql -d "$dir" "${envs[@]}" \
+        --cmd "lua require('myconfig.sql').open_scratch([[$file]])" 2>&1); then
+    [ -s "$file" ] || rm -f -- "$file"
+    die "${out:-could not open $file in the SQL nvim}"
+fi
+exit 0

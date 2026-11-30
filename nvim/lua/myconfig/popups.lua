@@ -15,7 +15,8 @@
 --   width, height   fraction of the screen (default 0.9)
 --
 -- Building blocks (resolve / in_tmux / tmux_popup / float_term) are exported so more
--- helpers can be layered on top without duplicating the tmux-vs-float logic.
+-- helpers can be layered on top without duplicating the tmux-vs-float logic. M.run runs a
+-- helper script in the background without a popup (e.g. <leader>S -> bin/dev-sql).
 local M = {}
 
 local function notify_error(msg)
@@ -130,6 +131,34 @@ function M.float_term(argv, opts)
     return
   end
   vim.cmd.startinsert()
+end
+
+--- Run CMD (argv list; CMD[1] is looked up with M.resolve) in the background, without a
+--- popup; a non-zero exit is reported with vim.notify (stderr included).
+--- opts: title (for messages; default: basename), cwd, on_exit(res) (scheduled).
+function M.run(cmd, opts)
+  opts = opts or {}
+  local title = opts.title or vim.fs.basename(cmd[1])
+  local exe = M.resolve(cmd[1])
+  if not exe then
+    notify_error(("%s not found: run ./install.sh install"):format(cmd[1]))
+    return
+  end
+  local argv = vim.list_extend({ exe }, cmd, 2)
+  local ok, err = pcall(vim.system, argv, { text = true, cwd = opts.cwd }, function(res)
+    vim.schedule(function()
+      if res.code ~= 0 then
+        local msg = vim.trim(res.stderr or "")
+        notify_error(("%s failed (exit %d)%s"):format(title, res.code, msg ~= "" and ": " .. msg or ""))
+      end
+      if opts.on_exit then
+        opts.on_exit(res)
+      end
+    end)
+  end)
+  if not ok then
+    notify_error(("could not start %s: %s"):format(title, err))
+  end
 end
 
 --- Open CMD (argv list; CMD[1] is looked up with M.resolve) as a popup. See the header for opts.
