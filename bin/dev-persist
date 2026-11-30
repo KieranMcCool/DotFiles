@@ -32,8 +32,9 @@
 #     role/env; nvim then reloads its own session (nvim/lua/myconfig/session.lua).
 #   agent pane: DEV_AGENT_RESTORE_CMD if set (empty = leave a shell); else, if the agent ran
 #     at save time: `claude --continue` for claude (reopens its last conversation in that
-#     directory), any other agent is started again with its saved arguments. Nothing is
-#     started when DEV_AGENT_CMD is set to empty (no agents wanted).
+#     directory), `codex resume --last` for codex (also an npm `node .../codex.js`), any other
+#     agent is started again with its saved arguments. Nothing is started when DEV_AGENT_CMD
+#     is set to empty (no agents wanted).
 #     Restored dev sessions get CLAUDE_CODE_AUTO_CONNECT_IDE (saved value, else true), so the
 #     restored claude reconnects to the restored main nvim (nvim/lua/myconfig/plugins/claude.lua).
 #   nvim run from a shell: typed back in with the same arguments (e.g. its --listen socket).
@@ -177,8 +178,11 @@ pane_line() {
             if [ -n "$fg" ] && [ "$fg" != "$pid" ]; then
                 cmd=$(argv "$fg") || cmd=""
                 # e.g. a node-based claude whose argv[0] is node: comm says what it is.
-                [ "$(cat "/proc/$fg/comm" 2>/dev/null)" = claude ] \
-                    && [[ ${cmd%% *} != claude && ${cmd%% *} != */claude ]] && cmd=claude
+                comm=$(cat "/proc/$fg/comm" 2>/dev/null)
+                case "$comm" in
+                    claude|codex)
+                        [[ ${cmd%% *} != "$comm" && ${cmd%% *} != */"$comm" ]] && cmd=$comm ;;
+                esac
             fi ;;
         shell|"")
             if [ -n "$fg" ] && [ "$fg" != "$pid" ]; then
@@ -347,13 +351,18 @@ wait_for_prompt() {
 }
 
 agent_restore_cmd() {    # saved argv -> command to type, or empty
-    local saved=$1 first
+    local saved=$1 first second
     if [ -n "${DEV_AGENT_RESTORE_CMD+set}" ]; then printf '%s\n' "$DEV_AGENT_RESTORE_CMD"; return; fi
     [ -n "${DEV_AGENT_CMD+set}" ] && [ -z "$DEV_AGENT_CMD" ] && return
     [ -n "$saved" ] || return
     first=${saved%% *}
     first=${first##*/}
-    if [ "$first" = claude ]; then echo "claude --continue"; else printf '%s\n' "$saved"; fi
+    second=""
+    [[ $saved == *" "* ]] && { second=${saved#* }; second=${second%% *}; second=${second##*/}; }
+    if [ "$first" = claude ]; then echo "claude --continue"
+    elif [ "$first" = codex ] || { [[ $first == node* ]] && [[ $second == codex || $second == codex.js ]]; }; then
+        echo "codex resume --last"
+    else printf '%s\n' "$saved"; fi
 }
 
 do_restore() {

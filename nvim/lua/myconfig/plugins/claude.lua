@@ -25,6 +25,8 @@
 --   n  <leader>af  focus the agent pane
 --   n  <leader>aa / <leader>ad  accept / reject the proposed diff (same as :w / :q in it)
 -- Sending while Claude isn't connected queues the mention for ~10 s (start claude or run /ide).
+-- as/ab go by what runs in the agent pane: Claude -> claudecode (above); Codex -> the selection /
+-- file path is pasted into codex's input (myconfig/agent_paste.lua, also vim.g.agent_bridge).
 --
 -- Diffs: a proposed edit opens in a new tab (current | proposed). :w (or <leader>aa) accepts,
 -- :q (or <leader>ad) rejects; you can edit the proposal before accepting. When a diff opens,
@@ -37,6 +39,7 @@
 -- without interop; setting USERPROFILE skips the call); a Windows VS Code with the Claude
 -- extension open on the same /mnt/c folder is a second candidate (use /ide); keep repos in ~.
 local agent = require("myconfig.agent")
+local bridge = require("myconfig.agent_paste")
 local main = agent.is_main_nvim()
 
 -- Run a claudecode send command, then make sure the agent pane gets focus. A send to a
@@ -52,6 +55,16 @@ local function send_and_focus(cmd)
   if not connected then
     vim.notify("Claude not connected: mention queued ~10 s (start claude, or /ide)", vim.log.levels.WARN)
     agent.focus_agent()
+  end
+end
+
+-- Send through claudecode or paste into a codex-like agent, by what runs in the agent pane.
+local function dispatch(claude_cmd, paste_fn)
+  local route = bridge.route()
+  if route == "paste" then
+    paste_fn()
+  elseif route == "claude" then
+    send_and_focus(claude_cmd)
   end
 end
 
@@ -130,25 +143,25 @@ return {
       {
         "<leader>as",
         function()
-          send_and_focus("ClaudeCodeSend")
+          dispatch("ClaudeCodeSend", bridge.send_selection)
         end,
         mode = "x",
-        desc = "Agent: send selection to Claude",
+        desc = "Agent: send selection (Claude/Codex)",
       },
       {
         "<leader>as",
         function()
-          send_and_focus("ClaudeCodeTreeAdd")
+          dispatch("ClaudeCodeTreeAdd", bridge.send_tree)
         end,
         ft = "NvimTree",
-        desc = "Agent: add file to Claude",
+        desc = "Agent: send file(s) (Claude/Codex)",
       },
       {
         "<leader>ab",
         function()
-          send_and_focus("ClaudeCodeAdd %")
+          dispatch("ClaudeCodeAdd %", bridge.send_buffer)
         end,
-        desc = "Agent: add current file to Claude",
+        desc = "Agent: send current file (Claude/Codex)",
       },
       {
         "<leader>af",

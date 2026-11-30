@@ -32,7 +32,8 @@
 #
 # Hooks for other tools (set on every dev session):
 #   session env      DEV_SESSION, DEV_ROOT, DEV_NVIM_SOCKET (seen by all panes, popups, nvim)
-#   session options  @dev_root, @dev_agent_pane, @dev_nvim_pane, @dev_nvim_socket
+#   session options  @dev_root, @dev_agent_pane, @dev_nvim_pane, @dev_nvim_socket,
+#                    @dev_agent (agent command name, e.g. claude or codex; unset without agent)
 #   pane option      @dev_role = agent | shell | editor
 #
 # Claude Code bridge: the session env also has CLAUDE_CODE_AUTO_CONNECT_IDE=true (unless the
@@ -41,6 +42,8 @@
 # the main nvim, run /ide in claude. bin/dev-persist restores the variable after a reboot
 # (and adds it to sessions saved without it). For a running older session, recreate it or:
 #   tmux set-environment -t =NAME CLAUDE_CODE_AUTO_CONNECT_IDE true   (then restart claude)
+# Codex (DEV_AGENT_CMD=codex): <leader>as / <leader>ab in nvim paste the selection / file path
+# into codex's input instead (nvim/lua/myconfig/agent_paste.lua).
 #
 # WSL2: works as on native Linux. Without systemd XDG_RUNTIME_DIR may be unset; dev-nvim
 # then uses ${TMPDIR:-/tmp}/nvim-dev-<uid>/. Keep repos inside the distro (~/...), not
@@ -183,6 +186,11 @@ if ! exists "$name"; then
     tmux set-option -t "=$name:" @dev_root "$dir" \; \
         set-option -t "=$name:" @dev_agent_pane "$apane" \; \
         set-option -t "=$name:" @dev_nvim_socket "$sock"
+    # Which agent the pane is for (nvim's <leader>as routing when it is not running).
+    if [ -n "$agent_cmd" ]; then
+        agent_name=${agent_cmd%% *}
+        tmux set-option -t "=$name:" @dev_agent "${agent_name##*/}"
+    fi
     right=$(tmux split-window -h -d -P -F '#{pane_id}' -t "$apane" -l 35% -c "$dir")
     low=$(tmux split-window -v -d -P -F '#{pane_id}' -t "$right" -l 50% -c "$dir")
     tmux set-option -p -t "$apane" @dev_role agent \; \
