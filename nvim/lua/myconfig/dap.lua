@@ -4,7 +4,9 @@
 --
 -- KEYMAPS (also visible with :Telescope keymaps, every map has a desc)
 --   F5            start (config picker) / continue      <leader>dd  pick config, start a NEW session
---   Shift-F5      stop (terminate)                      <leader>dl  run last config
+--   Shift-F5      stop (terminate; whole compound if    <leader>dl  run last config (or compound)
+--                 it has stopAll)                       <leader>dT  stop compound / all sessions
+--                                                       <leader>ds  pick session (dap-ui follows it)
 --   Ctrl-Shift-F5 restart                               <leader>dt / dR / dP  terminate / restart / pause
 --   F6            pause                                 <leader>do / di / dO  step over / into / out
 --   F9            toggle breakpoint                     <leader>dC  run to cursor
@@ -25,8 +27,14 @@
 -- cwd, which is also ${workspaceFolder}) every time a session starts, so start nvim at the
 -- project root. Supported: promptString/pickString inputs, ${env:X}, ${file},
 -- ${command:pickProcess}/${command:pickFile}, `linux` sub-blocks, comments and trailing commas
--- (M.jsonc_decode). NOT supported: `command` inputs, preLaunchTask/postDebugTask (a warning is
--- shown; build first, e.g. in a toggleterm), `compounds`.
+-- (M.jsonc_decode), `presentation` hidden/order. NOT supported: `command` inputs,
+-- preLaunchTask/postDebugTask (a warning is shown; build first, e.g. in a toggleterm).
+--
+-- COMPOUNDS (myconfig/dap_compounds.lua): launch.json `compounds` are listed in the picker as
+-- "<name> (compound)" and start all their configurations as concurrent sessions (mixed types
+-- need every adapter; nothing starts if one is missing). Inputs are prompted one at a time.
+-- Shift-F5 stops the whole compound only with "stopAll": true; <leader>dT always does;
+-- :DapTerminate and Ctrl-Shift-F5 act on the focused session. <leader>ds switches sessions.
 --
 -- TERMINALS / WSL2
 --   * Modified F-keys arrive differently per terminal: tmux sends Shift-F5 as <F17>,
@@ -108,7 +116,7 @@ local function k(lhs, rhs, desc, mode)
 end
 
 local function continue() dap().continue() end
-local function terminate() dap().terminate() end
+local function terminate() require("myconfig.dap_compounds").terminate() end
 local function restart() dap().restart() end
 local function pause() dap().pause() end
 local function step_over() dap().step_over() end
@@ -132,8 +140,11 @@ M.keys = {
 
   -- <leader>d...
   k("<leader>dd", function() dap().continue({ new = true }) end, "pick config and start"),
-  k("<leader>dl", function() dap().run_last() end, "run last"),
+  k("<leader>dl", function() require("myconfig.dap_compounds").run_last() end, "run last"),
   k("<leader>dt", terminate, "terminate"),
+  k("<leader>dT", function() require("myconfig.dap_compounds").terminate_group_or_all() end,
+    "stop compound / all sessions"),
+  k("<leader>ds", function() require("myconfig.dap_compounds").pick_session() end, "pick session"),
   k("<leader>dR", restart, "restart"),
   k("<leader>dP", pause, "pause"),
   k("<leader>do", step_over, "step over"),
@@ -360,6 +371,7 @@ function M.setup(opts)
   d.listeners.before.event_exited["myconfig"] = maybe_close_ui
 
   M.register(opts)
+  require("myconfig.dap_compounds").setup()
 end
 
 return M
