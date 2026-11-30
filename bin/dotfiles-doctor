@@ -342,6 +342,7 @@ detect_dncdbg() {
 
 # Lookup order (#12 must use the same): $DEBUGPY_PYTHON, ~/.virtualenvs/debugpy, Mason's
 # debugpy venv, then python3 on PATH. Reports the first interpreter that can import debugpy.
+# nvim/lua/myconfig/dap_python.lua (debugpy_candidates) uses the same lookup order: keep in sync.
 detect_debugpy() {
     local py ver
     local data="${XDG_DATA_HOME:-$HOME/.local/share}"

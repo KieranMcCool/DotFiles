@@ -16,6 +16,8 @@
 --   <leader>dU  toggle dap-ui auto open/close           <leader>dq  breakpoints -> quickfix
 --   <leader>dr  toggle REPL/console tray (layout 2)     <leader>de  evaluate word / selection (n, v)
 --   <leader>dj / dk  stack frame down / up
+--   python buffers: <leader>dn / dN debug nearest test / test class, <leader>df current file
+--   (myconfig/dap_python.lua)
 -- F12 is deliberately unmapped (tmux nested toggle); go-to-definition is `gd`.
 --
 -- LAUNCH.JSON is the source of truth. nvim-dap reads ./.vscode/launch.json (relative to the

@@ -1,0 +1,85 @@
+// Example .vscode/launch.json for Python (nvim-dap + nvim-dap-python, also valid for VSCode).
+// Copy to <project>/.vscode/launch.json and start nvim at the project root. Comments and
+// trailing commas are fine (JSONC). See nvim/lua/myconfig/dap_python.lua for the details.
+//
+// Without a launch.json, python buffers still offer "Python: current file", "... (args)" and
+// "Python: attach to debugpy (host:port)" in the F5 picker, plus <leader>dn / <leader>dN
+// (nearest test / test class) and <leader>df (current file).
+//
+// CONTAINER SIDE for the attach configs (docker or podman; dev-container-engine picks one):
+//   $(dev-container-engine) run --rm -p 127.0.0.1:5678:5678 -v "$PWD":/app:Z -w /app python:3.12-slim \
+//     sh -c 'pip install debugpy && python -m debugpy --listen 0.0.0.0:5678 --wait-for-client main.py'
+//   (:Z relabels for SELinux and is harmless elsewhere; drop --wait-for-client to start running
+//   immediately.) Compose:
+//     services:
+//       app:
+//         ports: ["127.0.0.1:5678:5678"]
+//         volumes: [".:/app:Z"]
+//         command: python -m debugpy --listen 0.0.0.0:5678 -m app
+//   debugpy must listen on 0.0.0.0 inside the container; publish on 127.0.0.1 on the host.
+//   WSL2: with Docker Desktop WSL integration or podman in the distro, localhost works as-is.
+//   A Windows-side engine without integration: use the Windows host IP
+//   (ip route show default | awk '{print $3}') or networkingMode=mirrored in .wslconfig.
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      // Interpreter: auto-detected (VIRTUAL_ENV, then .venv/venv up from the file, then python3).
+      // Pin it with "python": "${workspaceFolder}/.venv/bin/python"
+      // or "python": "${command:python.interpreterPath}" (same auto-detection in nvim).
+      "name": "Python: file (launch.json)",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${file}",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+    },
+    {
+      "name": "Python: module",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "app",
+      "cwd": "${workspaceFolder}",
+      "envFile": "${workspaceFolder}/.env",
+      "console": "integratedTerminal",
+    },
+    {
+      "name": "Python: pytest current file",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "args": ["-s", "${file}"],
+      "cwd": "${workspaceFolder}",
+      "justMyCode": false,
+      "console": "integratedTerminal",
+    },
+    {
+      // Fixed attach: the portable form (works the same in VSCode).
+      "name": "Python: attach to container (localhost:5678 -> /app)",
+      "type": "debugpy",
+      "request": "attach",
+      "connect": { "host": "localhost", "port": 5678 },
+      "pathMappings": [
+        { "localRoot": "${workspaceFolder}", "remoteRoot": "/app" },
+      ],
+      "justMyCode": true,
+    },
+    {
+      // Prompting attach. ${input:...} values are strings; nvim converts the port to a number
+      // (VSCode behaviour with a string port is untested - prefer the fixed config there).
+      "name": "Python: attach (prompt)",
+      "type": "debugpy",
+      "request": "attach",
+      "connect": { "host": "${input:debugpyHost}", "port": "${input:debugpyPort}" },
+      "pathMappings": [
+        { "localRoot": "${workspaceFolder}", "remoteRoot": "${input:remoteRoot}" },
+      ],
+      "justMyCode": true,
+    },
+  ],
+  "inputs": [
+    { "id": "debugpyHost", "type": "promptString", "description": "debugpy host", "default": "localhost" },
+    { "id": "debugpyPort", "type": "promptString", "description": "debugpy port", "default": "5678" },
+    { "id": "remoteRoot", "type": "promptString", "description": "Source root in the container", "default": "/app" },
+  ],
+}
