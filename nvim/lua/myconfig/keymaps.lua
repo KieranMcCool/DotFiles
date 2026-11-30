@@ -1,17 +1,22 @@
+-- Global keymaps. LSP maps are buffer-local (see myconfig.lsp).
+-- Reserved for later tickets, do not map here: <leader>D / <leader>G / <leader>S
+-- (popup mirrors), F5 / F9 / F10 / F11 (debugger), F12 (tmux nested toggle),
+-- <C-h>/<C-j>/<C-k>/<C-l> (vim-tmux-navigator) and <C-\> (remote-send prefix).
 local map = vim.keymap.set
-local opts = { noremap = true, silent = true }
 
--- Custom function to always open nvim-tree and focus it
+local function opts(desc)
+  return { noremap = true, silent = true, desc = desc }
+end
+
+-- Always open nvim-tree and focus it
 local function open_nvim_tree()
   local api = require("nvim-tree.api")
   if not api.tree.is_visible() then
     api.tree.open()
   end
-
   api.tree.focus()
 end
 
--- Custom function to close nvim-tree if it's open
 local function close_nvim_tree()
   local api = require("nvim-tree.api")
   if api.tree.is_visible() then
@@ -19,31 +24,30 @@ local function close_nvim_tree()
   end
 end
 
--- Control + B: Always open nvim-tree and make it active
-map("n", "<C-b>", open_nvim_tree, opts)
--- Alternative ways to close nvim-tree (more reliable than Ctrl+Shift+B)
-map("n", "<leader>bc", close_nvim_tree, opts) -- Leader + bc (b for tree, c for close)
-map("n", "<C-q>", close_nvim_tree, opts)
+-- File tree
+map("n", "<C-b>", open_nvim_tree, opts("Tree: open and focus"))
+map("n", "<leader>bc", close_nvim_tree, opts("Tree: close"))
+map("n", "<C-q>", close_nvim_tree, opts("Tree: close"))
 
-map("n", "<C-p>", ":Telescope find_files<CR>", opts)
-map("n", "<C-S-p>", ":Telescope commands<CR>", opts)
-map("n", "<Tab>", ":bnext<CR>", opts)
-map("n", "<S-Tab>", ":bprevious<CR>", opts)
-map("n", "<leader>bd", ":bdelete<CR>", opts)
+-- Telescope
+map("n", "<C-p>", "<cmd>Telescope find_files<CR>", opts("Find files"))
+map("n", "<C-S-p>", "<cmd>Telescope commands<CR>", opts("Commands"))
+map("n", "<leader>ff", "<cmd>Telescope find_files<CR>", opts("Find files"))
+map("n", "<leader>fg", "<cmd>Telescope live_grep<CR>", opts("Live grep"))
+map("n", "<leader>fb", "<cmd>Telescope buffers<CR>", opts("Buffers"))
+map("n", "<leader>fh", "<cmd>Telescope help_tags<CR>", opts("Help tags"))
 
--- Terminal keymaps (using toggleterm)
--- Note: <C-\> is handled by toggleterm's open_mapping in settings.lua
-map("n", "<C-t>", ":ToggleTerm<CR>", opts) -- Ctrl+t as alternative
-map("t", "<C-t>", "<C-\\><C-n>:ToggleTerm<CR>", opts)
-map("n", "<F12>", ":ToggleTerm<CR>", opts) -- F12 as backup option
-map("t", "<F12>", "<C-\\><C-n>:ToggleTerm<CR>", opts)
+-- Buffers
+map("n", "<Tab>", "<cmd>bnext<CR>", opts("Next buffer"))
+map("n", "<S-Tab>", "<cmd>bprevious<CR>", opts("Previous buffer"))
+map("n", "<leader>bd", "<cmd>bdelete<CR>", opts("Delete buffer"))
 
--- Additional terminal keymaps
-map("t", "<Esc>", "<C-\\><C-n>", opts) -- Easy escape from terminal mode
-map("n", "<leader>tf", ":ToggleTerm direction=float<CR>", opts) -- Floating terminal
-map("n", "<leader>th", ":ToggleTerm direction=horizontal<CR>", opts) -- Horizontal terminal
-map("n", "<leader>tv", ":ToggleTerm direction=vertical<CR>", opts) -- Vertical terminal
-
--- Simple terminal commands that should work even without toggleterm
-map("n", "<leader>t", ":terminal<CR>", opts) -- Simple terminal in current buffer
-map("n", "<leader>ts", ":split | terminal<CR>", opts) -- Terminal in horizontal split
+-- Terminal (toggleterm). Don't map <C-\>: it must stay free so
+-- `--remote-send '<C-\><C-n>...'` reliably reaches normal mode.
+map("n", "<C-t>", "<cmd>ToggleTerm<CR>", opts("Toggle terminal"))
+map("t", "<C-t>", "<cmd>ToggleTerm<CR>", opts("Toggle terminal"))
+map("t", "<Esc>", "<C-\\><C-n>", opts("Terminal: normal mode"))
+map("n", "<leader>tf", "<cmd>ToggleTerm direction=float<CR>", opts("Floating terminal"))
+map("n", "<leader>th", "<cmd>ToggleTerm direction=horizontal<CR>", opts("Horizontal terminal"))
+map("n", "<leader>tv", "<cmd>ToggleTerm direction=vertical<CR>", opts("Vertical terminal"))
+map("n", "<leader>ts", "<cmd>split | terminal<CR>", opts("Terminal in split"))

@@ -1,7 +1,7 @@
 FROM alpine:latest
 
-# INSTALL NEOVIM, GIT, NODEJS, NPM, DOTNET, AND BASH
-RUN apk add --no-cache neovim git curl nodejs npm icu-libs bash dotnet9-sdk aspnetcore9-runtime
+# INSTALL NEOVIM, GIT, NODEJS, NPM, DOTNET, BASH, AND TREESITTER BUILD DEPS (C COMPILER + TREE-SITTER CLI)
+RUN apk add --no-cache neovim git curl nodejs npm icu-libs bash dotnet9-sdk aspnetcore9-runtime build-base tree-sitter-cli ripgrep
 
 # Set npm global prefix for root and add to PATH
 ENV NPM_CONFIG_PREFIX=/root/.npm-global

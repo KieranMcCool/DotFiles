@@ -1,29 +1,52 @@
-local cmp = require("cmp")
-cmp.setup({
-  snippet = {
-    expand = function(args)
-      require("luasnip").lsp_expand(args.body)
-    end,
-  },
-  mapping = cmp.mapping.preset.insert({
-    ["<Tab>"] = cmp.mapping.confirm({ select = true }),
-  }),
-  sources = cmp.config.sources({
-    { name = "nvim_lsp" },
-    { name = "luasnip" },
+-- LSP configuration using the nvim 0.11+ API. Server definitions come from
+-- nvim-lspconfig's lsp/<name>.lua files; binaries are installed by mason.
+local M = {}
+
+-- Mason-installed and enabled at startup. csharp_ls may be replaced by Roslyn
+-- when easy-dotnet is added.
+M.servers = { "ts_ls", "html", "csharp_ls", "sqlls", "lua_ls", "pyright" }
+
+function M.setup()
+  vim.lsp.config("*", {
+    capabilities = require("cmp_nvim_lsp").default_capabilities(),
   })
-})
 
-require("mason").setup()
-require("mason-lspconfig").setup({
-  ensure_installed = { "ts_ls", "html", "csharp_ls", "sqlls" }
-})
+  vim.lsp.config("lua_ls", {
+    settings = {
+      Lua = {
+        runtime = { version = "LuaJIT" },
+        workspace = {
+          checkThirdParty = false,
+          library = { vim.env.VIMRUNTIME },
+        },
+      },
+    },
+  })
 
-local lspconfig = require("lspconfig")
-local servers = { "ts_ls", "html", "csharp_ls", "sqlls" }
+  vim.lsp.enable(M.servers)
 
-for _, server in ipairs(servers) do
-  lspconfig[server].setup({
-    capabilities = require("cmp_nvim_lsp").default_capabilities()
+  vim.diagnostic.config({
+    virtual_text = true,
+    severity_sort = true,
+    float = { border = "rounded" },
+  })
+
+  -- Buffer-local maps on attach. nvim's defaults already cover K (hover),
+  -- grr (references), gri (implementation), gra (code action), grn (rename),
+  -- [d / ]d (diagnostics) and <C-s> (signature help in insert mode).
+  vim.api.nvim_create_autocmd("LspAttach", {
+    group = vim.api.nvim_create_augroup("myconfig_lsp_attach", { clear = true }),
+    callback = function(ev)
+      local function map(lhs, rhs, desc)
+        vim.keymap.set("n", lhs, rhs, { buffer = ev.buf, silent = true, desc = desc })
+      end
+      map("gd", vim.lsp.buf.definition, "LSP: go to definition")
+      map("gD", vim.lsp.buf.declaration, "LSP: go to declaration")
+      map("<leader>ca", vim.lsp.buf.code_action, "LSP: code action")
+      map("<leader>rn", vim.lsp.buf.rename, "LSP: rename")
+      map("<leader>lf", function() vim.lsp.buf.format({ async = true }) end, "LSP: format buffer")
+    end,
   })
 end
+
+return M
