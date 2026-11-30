@@ -48,6 +48,9 @@ TOOLS=(
     "nvim|required|Core|0.12|editor"
     "fzf|required|Core|-|fuzzy picker (dev launcher, popups)"
     "rg|required|Core|-|ripgrep (telescope live grep)"
+    "tree-sitter|optional|Editor (#2)|0.25|tree-sitter CLI (nvim-treesitter builds parsers)"
+    "cc|optional|Editor (#2)|-|C compiler (nvim-treesitter builds parsers)"
+    "fd|optional|Editor (#2)|-|fast file finder (telescope find_files)"
     "lazygit|optional|Git (#7)|-|git popup prefix+G"
     "delta|optional|Git (#7)|-|diff pager for lazygit/git"
     "lazydocker|optional|Containers (#6)|-|container popup prefix+D"
@@ -96,6 +99,22 @@ HINT[rg.fedora]="sudo dnf install ripgrep"
 HINT[rg.ubuntu]="sudo apt install ripgrep"
 HINT[rg.arch]="sudo pacman -S ripgrep"
 HINT[rg.alpine]="sudo apk add ripgrep"
+
+HINT[tree-sitter.fedora]="sudo dnf install tree-sitter-cli"
+HINT[tree-sitter.ubuntu]="apt's tree-sitter-cli is older than 0.25: npm install -g tree-sitter-cli, or
+cargo install --locked tree-sitter-cli, or the binary from https://github.com/tree-sitter/tree-sitter/releases"
+HINT[tree-sitter.arch]="sudo pacman -S tree-sitter-cli"
+HINT[tree-sitter.alpine]="sudo apk add tree-sitter-cli   (the GitHub release binaries are glibc-only)"
+
+HINT[cc.fedora]="sudo dnf install gcc"
+HINT[cc.ubuntu]="sudo apt install build-essential"
+HINT[cc.arch]="sudo pacman -S base-devel"
+HINT[cc.alpine]="sudo apk add build-base"
+
+HINT[fd.fedora]="sudo dnf install fd-find"
+HINT[fd.ubuntu]="sudo apt install fd-find   (the binary is called fdfind; telescope finds it under either name)"
+HINT[fd.arch]="sudo pacman -S fd"
+HINT[fd.alpine]="sudo apk add fd"
 
 HINT[lazygit.fedora]="sudo dnf install lazygit   (Fedora < 42: sudo dnf copr enable dejan/lazygit first)"
 HINT[lazygit.ubuntu]="sudo apt install lazygit   (Ubuntu 26.04+; older releases: the binary from
@@ -260,6 +279,30 @@ detect_tmux() {
     # "tmux 3.8", "tmux 3.5a", "tmux next-3.6"
     FOUND_VER=$(probe tmux -V 2>&1 | first_version)
     return 0
+}
+
+# Any of cc/gcc/clang will do for nvim-treesitter parser builds.
+detect_cc() {
+    local c
+    for c in cc gcc clang; do
+        FOUND_PATH=$(command -v "$c" 2>/dev/null) || continue
+        FOUND_VER=$(probe "$c" --version 2>&1 | first_version)
+        [ "$c" = cc ] || FOUND_NOTE=$c
+        return 0
+    done
+    return 1
+}
+
+# Debian/Ubuntu install fd as fdfind.
+detect_fd() {
+    local c
+    for c in fd fdfind; do
+        FOUND_PATH=$(command -v "$c" 2>/dev/null) || continue
+        FOUND_VER=$(probe "$c" --version 2>&1 | first_version)
+        [ "$c" = fd ] || FOUND_NOTE=$c
+        return 0
+    done
+    return 1
 }
 
 detect_docker() {

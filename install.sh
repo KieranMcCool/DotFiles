@@ -30,7 +30,8 @@ do_symlinks() {
     ln -sf "$PWD/bash/bash_aliases" "$HOME/.bash_aliases"
     ln -sf "$PWD/zsh/zshrc" "$HOME/.zshrc"
     ensure_owned_dir "$HOME/.config"
-    ln -sf "$PWD/nvim" "$HOME/.config/nvim"
+    # -n: if the link already exists, replace it instead of creating a link inside its target.
+    ln -sfn "$PWD/nvim" "$HOME/.config/nvim"
     ln -sf "$PWD/cron/cronfile" "$HOME/.cronfile"
     crontab "$PWD/cron/cronfile"
     ln -sf "$PWD/tmux/tmux.conf" "$HOME/.tmux.conf"
@@ -55,7 +56,7 @@ do_symlinks() {
     ensure_owned_dir "$HOME/.claude"
     ensure_owned_dir "$HOME/.claude/skills"
     ensure_owned_dir "$HOME/.claude/agents"
-    ln -sf "$PWD/claude/scripts" "$HOME/.claude/scripts"
+    ln -sfn "$PWD/claude/scripts" "$HOME/.claude/scripts"
     for f in "$HOME/.claude/skills"/*; do
         [ -L "$f" ] || continue
         [[ "$(readlink "$f")" == "$PWD/claude/skills/"* ]] && [ ! -e "$f" ] && rm "$f"
@@ -67,12 +68,12 @@ do_symlinks() {
     for f in "$PWD/claude/skills"/*; do
         [ -e "$f" ] || continue
         [ "$(basename "$f")" = ".gitkeep" ] && continue
-        ln -sf "$f" "$HOME/.claude/skills/$(basename "$f")"
+        ln -sfn "$f" "$HOME/.claude/skills/$(basename "$f")"
     done
     for f in "$PWD/claude/agents"/*; do
         [ -e "$f" ] || continue
         [ "$(basename "$f")" = ".gitkeep" ] && continue
-        ln -sf "$f" "$HOME/.claude/agents/$(basename "$f")"
+        ln -sfn "$f" "$HOME/.claude/agents/$(basename "$f")"
     done
 }
 
