@@ -8,6 +8,8 @@
 --   SQL buffers: <leader>qr run buffer (visual: the selection), <leader>qp run paragraph,
 --                <leader>qc choose the connection
 --   :SqlNew :SqlConnect [name] :SqlFind :SqlGrep
+--   :SqlKinit [principal] :SqlKlist   Windows/Kerberos auth for SQL Server (myconfig/sqlauth.lua,
+--                                     setup: sql/connections.example.lua)
 --
 -- Scratch files: $SQL_SCRATCH_DIR (default ~/Documents/sql-scratch)/<repo>/<ts>_Query.sql.
 -- They are saved automatically while you type, and files left empty are deleted when their
@@ -15,7 +17,8 @@
 --
 -- Connections: $SQL_CONNECTIONS_FILE, else <dotfiles>/sql/connections_private.lua
 -- (gitignored; template: sql/connections.example.lua). A Lua file returning a list of
--- { name = "...", url = "..." | function() return "..." end, projects = { "<repo>", ... } }.
+-- { name = "...", url = "..." | function() return "..." end, projects = { "<repo>", ... },
+--   krb5_principal = "user@REALM" (optional, for :SqlKinit) }.
 -- A scratch buffer is bound to the connection listing its repo in `projects`, else to the
 -- only connection if there is exactly one; otherwise you pick one on the first run.
 local M = {}
@@ -63,15 +66,18 @@ end
 
 -- Connections ------------------------------------------------------------------------
 
+--- The dotfiles checkout: ~/.config/nvim is a symlink to <dotfiles>/nvim.
+function M.dotfiles_dir()
+  return vim.fs.dirname(vim.fn.resolve(vim.fn.stdpath("config")))
+end
+
 function M.connections_file()
   local f = vim.env.SQL_CONNECTIONS_FILE
   if f and f ~= "" then
     return vim.fs.normalize(f)
   end
-  -- ~/.config/nvim is a symlink to <dotfiles>/nvim. Kept outside nvim/ on purpose:
-  -- nvim/Dockerfile copies that directory into an image.
-  local config = vim.fn.resolve(vim.fn.stdpath("config"))
-  return vim.fs.joinpath(vim.fs.dirname(config), "sql", "connections_private.lua")
+  -- Kept outside nvim/ on purpose: nvim/Dockerfile copies that directory into an image.
+  return vim.fs.joinpath(M.dotfiles_dir(), "sql", "connections_private.lua")
 end
 
 local connections, loaded_stamp
@@ -141,8 +147,11 @@ function M.bind(buf, c)
   end
   vim.b[buf].db = url
   vim.b[buf].db_name = c.name
+  -- Windows/Kerberos connections: warn and skip the completion fetch without a ticket
+  -- (:SqlKinit fetches it afterwards).
+  local auth_ok = require("myconfig.sqlauth").check(c, url)
   -- Schema for completion (connects synchronously; fails if the server is down).
-  if #vim.api.nvim_get_runtime_file("autoload/vim_dadbod_completion.vim", false) > 0 then
+  if auth_ok and #vim.api.nvim_get_runtime_file("autoload/vim_dadbod_completion.vim", false) > 0 then
     local ok, err = pcall(vim.fn["vim_dadbod_completion#fetch"], buf)
     if not ok then
       err = tostring(err):match("DB exec error: ([^\n]*)") or tostring(err)
@@ -194,6 +203,7 @@ end
 
 local function with_db(fn)
   if has_db() then
+    require("myconfig.sqlauth").check_buffer() -- warns only; the .dbout shows the real error
     fn()
   else
     M.connect(nil, fn)
@@ -231,6 +241,9 @@ end
 local function op_expr(motion)
   return function()
     if has_db() then
+      vim.schedule(function()
+        require("myconfig.sqlauth").check_buffer()
+      end)
       return vim.fn["db#op_exec"]() .. motion
     end
     local visual = motion == ""
@@ -352,6 +365,9 @@ end
 
 function M.setup()
   local group = vim.api.nvim_create_augroup("myconfig_sql", { clear = true })
+  local sqlauth = require("myconfig.sqlauth")
+  sqlauth.setup_path() -- sql/bin/sqlcmd first on PATH: picks ODBC/go sqlcmd per auth mode
+  sqlauth.setup_commands()
 
   vim.api.nvim_create_autocmd({ "InsertLeave", "TextChanged", "BufLeave", "FocusLost" }, {
     group = group,

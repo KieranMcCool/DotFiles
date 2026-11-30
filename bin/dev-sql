@@ -26,7 +26,8 @@
 #
 # WSL2: ~/Documents usually doesn't exist in the Linux home (it is created). To share the
 # queries with Windows set SQL_SCRATCH_DIR=/mnt/c/Users/<you>/Documents/sql-scratch (slower
-# filesystem, fine for small files); sockets always stay on the Linux filesystem.
+# filesystem, fine for small files); sockets always stay on the Linux filesystem. Windows
+# (Kerberos) auth to SQL Server from WSL2: see sql/connections.example.lua (kinit in the distro).
 #
 # Exit: 0 ok, 1 runtime error (cannot create the file / reach nvim), 2 usage error or bad DIR.
 

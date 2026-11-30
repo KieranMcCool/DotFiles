@@ -3,8 +3,10 @@
 local M = {}
 
 -- Mason-installed and enabled at startup. C#: Roslyn via easy-dotnet (plugins/dotnet.lua,
--- client `easy_dotnet`; the maps below apply to it too).
-M.servers = { "ts_ls", "html", "sqlls", "lua_ls", "pyright" }
+-- client `easy_dotnet`; the maps below apply to it too). SQL: no LSP; schema-aware completion
+-- comes from vim-dadbod-completion (plugins/db.lua). sqlls was dropped: a fresh mason install
+-- of sql-language-server 1.7.1 (latest) crashes, and its default lint rules flood T-SQL.
+M.servers = { "ts_ls", "html", "lua_ls", "pyright" }
 
 function M.setup()
   vim.lsp.config("*", {

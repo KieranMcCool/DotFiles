@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# sqlcmd shim for the nvim SQL workspace (ticket #20). nvim/lua/myconfig/sqlauth.lua puts this
+# directory first on nvim's PATH, so every `sqlcmd` that vim-dadbod, dadbod-completion and
+# dadbod-ui run lands here. It picks the real client per invocation and execs it with argv and
+# environment untouched:
+#
+#   argv has -E (Windows/Kerberos auth)      -> ODBC sqlcmd (mssql-tools18): go-sqlcmd has no
+#                                               Kerberos on Linux (falls back to NTLM: "Login failed for user ''")
+#   argv has --authentication-method (Entra) -> go-sqlcmd (the ODBC sqlcmd has no such flag)
+#   otherwise (SQL auth)                     -> $SQLCMD_GO, else the first real sqlcmd on PATH,
+#                                               else the ODBC one (same as without the shim)
+#
+# Discovery: ODBC = $SQLCMD_ODBC, else a sqlcmd on PATH under */mssql-tools*/bin/, else
+# /opt/mssql-tools18/bin/sqlcmd or /opt/mssql-tools/bin/sqlcmd (not on PATH by default).
+# go = $SQLCMD_GO, else the first other sqlcmd on PATH. This directory (and anything resolving to
+# this script) is skipped, so there is no recursion. No --version probes: fast and deterministic.
+#
+# Env: SQLCMD_ODBC=/path, SQLCMD_GO=/path   explicit binaries
+#      SQLCMD_KERBEROS_CLIENT=odbc|go       client for -E (default odbc; `go` only once go-sqlcmd
+#                                           ships Kerberos, which then needs a FILE: ccache)
+#
+# Usage: sqlcmd [sqlcmd args...]
+#        sqlcmd --shim-which [sqlcmd args...]   print the binary that would run (exit 1 + reason
+#                                               on stderr if there is none)
+#
+# Exit: that of the real sqlcmd; 1 no suitable client for the auth mode; 127 no sqlcmd at all.
+
+set -u
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")
+SELF_DIR=$(dirname "$SELF")
+
+die() { # code message
+    echo "sqlcmd (dotfiles shim): $2" >&2
+    exit "$1"
+}
+
+# All real sqlcmd executables on PATH, in order, one per line (skipping this shim).
+path_candidates() {
+    local IFS=: dir real cand seen=":"
+    for dir in $PATH; do
+        [ -n "$dir" ] || dir=.
+        real=$(readlink -f "$dir" 2>/dev/null) || continue
+        [ "$real" = "$SELF_DIR" ] && continue
+        cand="$dir/sqlcmd"
+        [ -f "$cand" ] && [ -x "$cand" ] || continue
+        real=$(readlink -f "$cand" 2>/dev/null || echo "$cand")
+        [ "$real" = "$SELF" ] && continue
+        case "$seen" in *":$real:"*) continue ;; esac
+        seen="$seen$real:"
+        printf '%s\n' "$cand"
+    done
+}
+
+is_odbc_path() {
+    case "$1" in */mssql-tools*/bin/sqlcmd) return 0 ;; esac
+    return 1
+}
+
+explicit() { # VAR -> prints its value if set (validated below)
+    [ -n "${!1:-}" ] || return 1
+    printf '%s\n' "${!1}"
+}
+
+find_odbc() {
+    local c
+    explicit SQLCMD_ODBC && return 0
+    while IFS= read -r c; do
+        is_odbc_path "$c" && { printf '%s\n' "$c"; return 0; }
+    done < <(path_candidates)
+    for c in /opt/mssql-tools18/bin/sqlcmd /opt/mssql-tools/bin/sqlcmd; do
+        [ -x "$c" ] && { printf '%s\n' "$c"; return 0; }
+    done
+    return 1
+}
+
+find_go() {
+    local c
+    explicit SQLCMD_GO && return 0
+    while IFS= read -r c; do
+        is_odbc_path "$c" || { printf '%s\n' "$c"; return 0; }
+    done < <(path_candidates)
+    return 1
+}
+
+find_any() {
+    explicit SQLCMD_GO && return 0
+    path_candidates | head -n 1 | grep . && return 0
+    find_odbc
+}
+
+# Auth mode from argv. Values of options that take one are skipped, so a query or file name
+# that happens to be "-E" is not mistaken for the flag.
+MODE=sql
+scan_args() {
+    local skip=0 a
+    for a in "$@"; do
+        if [ $skip = 1 ]; then skip=0; continue; fi
+        case "$a" in
+            -E) [ "$MODE" = sql ] && MODE=kerberos ;;
+            --authentication-method|--authentication-method=*) MODE=entra ;;
+            -S|-U|-P|-d|-i|-o|-Q|-q|-s|-H|-v|-f|-l|-t|-w|-c|-a) skip=1 ;;
+        esac
+    done
+}
+
+for var in SQLCMD_ODBC SQLCMD_GO; do
+    v=${!var:-}
+    [ -z "$v" ] || { [ -f "$v" ] && [ -x "$v" ]; } || die 1 "$var=$v is not an executable file"
+done
+
+WHICH=0
+if [ "${1:-}" = --shim-which ]; then
+    WHICH=1
+    shift
+fi
+scan_args "$@"
+
+INSTALL_ODBC="Install mssql-tools18 (see dotfiles-doctor, group 'SQL auth') or set SQLCMD_ODBC=/path/to/sqlcmd"
+INSTALL_GO="Install go-sqlcmd (see dotfiles-doctor) or set SQLCMD_GO=/path/to/sqlcmd"
+
+real=""
+case "$MODE" in
+    kerberos)
+        client=${SQLCMD_KERBEROS_CLIENT:-odbc}
+        case "$client" in
+            odbc)
+                if ! real=$(find_odbc); then
+                    [ -n "$(find_go)" ] || die 127 "sqlcmd not installed. Windows/Kerberos auth (-E) needs the ODBC sqlcmd: $INSTALL_ODBC"
+                    die 1 "Windows/Kerberos auth (-E) needs the ODBC sqlcmd (mssql-tools18); go-sqlcmd falls back to NTLM on Linux (\"Login failed for user ''\"). $INSTALL_ODBC"
+                fi
+                ;;
+            go) real=$(find_go) || die 127 "SQLCMD_KERBEROS_CLIENT=go but no go-sqlcmd found: $INSTALL_GO" ;;
+            *) die 1 "SQLCMD_KERBEROS_CLIENT must be odbc or go (got '$client')" ;;
+        esac
+        ;;
+    entra)
+        if ! real=$(find_go); then
+            [ -n "$(find_odbc)" ] || die 127 "sqlcmd not installed. Entra ID auth (authentication=...) needs go-sqlcmd: $INSTALL_GO"
+            die 1 "Entra ID auth (authentication=... -> --authentication-method) needs go-sqlcmd; the ODBC sqlcmd has no such flag. $INSTALL_GO"
+        fi
+        ;;
+    *)
+        real=$(find_any) || die 127 "sqlcmd not installed (see dotfiles-doctor)"
+        ;;
+esac
+
+if [ $WHICH = 1 ]; then
+    printf '%s\n' "$real"
+    exit 0
+fi
+exec "$real" "$@"

@@ -12,7 +12,8 @@
 # Read-only guarantee: this never installs, writes, starts or enables anything (no sudo, no package
 # managers). The only commands it runs are `command -v`, `<tool> --version`/`tmux -V`, `docker info`,
 # `dotnet tool list -g`, `dncdbg --version`, `python -B -c 'import debugpy'`, `systemctl --user is-enabled|is-active`
-# and the read-only bin/dev-container-engine helper.
+# and the read-only bin/dev-container-engine helper. SQL auth (#20) also reads krb5.conf (+ its
+# include/includedir files) and runs `klist -s`, `klist -V` and the ODBC `sqlcmd -?`.
 #
 # To add a check: append a line to TOOLS, optionally define detect_<id> (with "-" mapped to "_"),
 # and add HINT[<id>.<family>] / HINT[<id>.any] / WSL_NOTE[<id>] entries.
@@ -58,6 +59,10 @@ TOOLS=(
     "podman|optional|Containers (#6)|-|container engine"
     "psql|optional|SQL (#8)|-|Postgres client"
     "sqlcmd|optional|SQL (#8)|-|SQL Server client (go-sqlcmd)"
+    "sqlcmd-odbc|optional|SQL auth (#20)|-|ODBC sqlcmd (mssql-tools18) for Windows/Kerberos auth"
+    "klist|optional|SQL auth (#20)|-|Kerberos tickets (Windows auth to SQL Server)"
+    "kinit|optional|SQL auth (#20)|-|Kerberos login (:SqlKinit)"
+    "az|optional|SQL auth (#20)|-|Azure CLI (Entra ActiveDirectoryDefault)"
     "dotnet|optional|.NET (#10/#11)|10|.NET SDK (10+ for the Roslyn LSP; projects may target older)"
     "easydotnet|optional|.NET (#10/#11)|-|EasyDotnet global tool (easy-dotnet.nvim server)"
     "roslyn-ls|optional|.NET (#10/#11)|-|roslyn-language-server (C# LSP for easy-dotnet)"
@@ -156,6 +161,33 @@ HINT[sqlcmd.fedora]="add the packages.microsoft.com repo, then sudo dnf install 
 binary from https://github.com/microsoft/go-sqlcmd/releases"
 HINT[sqlcmd.ubuntu]="add the packages.microsoft.com repo, then sudo apt install sqlcmd (go-sqlcmd), or the
 binary from https://github.com/microsoft/go-sqlcmd/releases"
+
+HINT[sqlcmd-odbc.any]="mssql-tools18, see https://learn.microsoft.com/sql/linux/sql-server-linux-setup-tools
+(installs to /opt/mssql-tools18/bin, found there without PATH changes; or set SQLCMD_ODBC=/path/to/sqlcmd)"
+HINT[sqlcmd-odbc.fedora]="curl -fsSL https://packages.microsoft.com/config/rhel/9/prod.repo | sudo tee /etc/yum.repos.d/mssql-release.repo
+sudo ACCEPT_EULA=Y dnf install mssql-tools18 unixODBC   (installs to /opt/mssql-tools18/bin; no PATH change needed)"
+HINT[sqlcmd-odbc.ubuntu]="add the packages.microsoft.com repo (as for sqlcmd), then
+sudo ACCEPT_EULA=Y apt install mssql-tools18 unixodbc   (installs to /opt/mssql-tools18/bin; no PATH change needed)"
+HINT[sqlcmd-odbc.arch]="AUR: mssql-tools (e.g. yay -S mssql-tools; pulls msodbcsql)"
+HINT[sqlcmd-odbc.alpine]="msodbcsql18 + mssql-tools18 .apk files from Microsoft (see
+https://learn.microsoft.com/sql/linux/sql-server-linux-setup-tools), then sudo apk add --allow-untrusted <both .apk>"
+
+HINT[klist.fedora]="sudo dnf install krb5-workstation"
+HINT[klist.ubuntu]="sudo apt install krb5-user"
+HINT[klist.arch]="sudo pacman -S krb5"
+HINT[klist.alpine]="sudo apk add krb5"
+WSL_NOTE[klist]="kinit user@REALM inside the distro against the corporate KDC (no domain join needed);
+DNS/VPN/clock-skew notes in sql/connections.example.lua"
+HINT[kinit.fedora]=${HINT[klist.fedora]}
+HINT[kinit.ubuntu]=${HINT[klist.ubuntu]}
+HINT[kinit.arch]=${HINT[klist.arch]}
+HINT[kinit.alpine]=${HINT[klist.alpine]}
+
+HINT[az.fedora]="sudo dnf install azure-cli"
+HINT[az.ubuntu]="curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash   (or pipx install azure-cli)"
+HINT[az.arch]="sudo pacman -S azure-cli"
+HINT[az.alpine]="pipx install azure-cli   (needs python3, gcc, musl-dev, libffi-dev, openssl-dev)"
+WSL_NOTE[az]="az login --use-device-code (no browser in WSL needed)"
 
 HINT[dotnet.fedora]="sudo dnf install dotnet-sdk-10.0"
 HINT[dotnet.ubuntu]="sudo apt install dotnet-sdk-10.0"
@@ -317,6 +349,49 @@ detect_fd() {
 detect_docker() {
     detect_generic docker || return 1
     probe docker --version 2>&1 | grep -qi podman && FOUND_NOTE="podman-docker shim"
+    return 0
+}
+
+# Same lookup as sql/bin/sqlcmd (the shim nvim uses for -E): $SQLCMD_ODBC, a sqlcmd on PATH under
+# */mssql-tools*/bin, then /opt/mssql-tools18 and /opt/mssql-tools (not on PATH by default).
+detect_sqlcmd_odbc() {
+    local p="" c IFS=:
+    if [ -n "${SQLCMD_ODBC:-}" ]; then
+        [ -f "$SQLCMD_ODBC" ] && [ -x "$SQLCMD_ODBC" ] || return 1
+        p=$SQLCMD_ODBC
+        FOUND_NOTE="SQLCMD_ODBC"
+    else
+        for c in $PATH; do
+            case "$c/sqlcmd" in */mssql-tools*/bin/sqlcmd) [ -x "$c/sqlcmd" ] && { p="$c/sqlcmd"; break; } ;; esac
+        done
+        if [ -z "$p" ]; then
+            for c in /opt/mssql-tools18/bin/sqlcmd /opt/mssql-tools/bin/sqlcmd; do
+                [ -x "$c" ] && { p=$c; break; }
+            done
+        fi
+        [ -n "$p" ] || return 1
+    fi
+    FOUND_PATH=$p
+    # "Microsoft (R) SQL Server Command Line Tool" / "Version 18.4.0001.1 Linux"
+    FOUND_VER=$(probe "$p" "-?" 2>&1 | grep -m 1 -i 'version' | first_version)
+    return 0
+}
+
+# MIT/Heimdal Kerberos tools have no --version; `klist -V` prints "Kerberos 5 version 1.21.3" (MIT).
+detect_klist() {
+    FOUND_PATH=$(command -v klist 2>/dev/null) || return 1
+    FOUND_VER=$(probe klist -V 2>&1 | first_version)
+    return 0
+}
+
+detect_kinit() {
+    FOUND_PATH=$(command -v kinit 2>/dev/null) || return 1
+    return 0
+}
+
+detect_az() {
+    FOUND_PATH=$(command -v az 2>/dev/null) || return 1
+    # `az --version` is slow (checks for updates); the path is enough.
     return 0
 }
 
@@ -548,6 +623,7 @@ check_tool() { # registry line
 # ---- group rules, run after the last tool of a group ----
 group_rules() { # group
     case "$1" in
+        "SQL auth"*) sql_auth_section ;;
         SQL*)
             if [ "${STATUS[psql]:-}" != ok ] && [ "${STATUS[sqlcmd]:-}" != ok ]; then
                 note "$C_YEL" "WARN: need at least one of psql/sqlcmd for the SQL workspace (#8)"
@@ -556,6 +632,59 @@ group_rules() { # group
             ;;
         Containers*) container_section ;;
     esac
+}
+
+# krb5.conf files: $KRB5_CONFIG (colon-separated) or /etc/krb5.conf, plus include/includedir.
+krb5_conf_files() {
+    local conf inc line d
+    local -a confs
+    IFS=: read -r -a confs <<<"${KRB5_CONFIG:-/etc/krb5.conf}"
+    for conf in "${confs[@]}"; do
+        [ -f "$conf" ] && [ -r "$conf" ] || continue
+        printf '%s\n' "$conf"
+        while read -r line; do
+            case "$line" in
+                includedir\ *)
+                    d=${line#includedir }
+                    for inc in "$d"/*; do
+                        # MIT rule: names of only [A-Za-z0-9_-], or ending in .conf
+                        case "${inc##*/}" in *[!A-Za-z0-9_-]*) [[ "$inc" == *.conf ]] || continue ;; esac
+                        [ -f "$inc" ] && [ -r "$inc" ] && printf '%s\n' "$inc"
+                    done
+                    ;;
+                include\ *) inc=${line#include }; [ -f "$inc" ] && [ -r "$inc" ] && printf '%s\n' "$inc" ;;
+            esac
+        done <"$conf"
+    done
+}
+
+sql_auth_section() {
+    local files realm
+    if [ "${STATUS[klist]:-}" != ok ]; then
+        note "$C_DIM" "krb5: n/a (klist not installed; only needed for Windows/Kerberos auth to SQL Server)"
+        return
+    fi
+    files=$(krb5_conf_files)
+    if [ -z "$files" ]; then
+        note "$C_YEL" "krb5: no ${KRB5_CONFIG:-/etc/krb5.conf}  ->  set up your AD realm (sql/connections.example.lua)"
+    else
+        realm=$(while IFS= read -r f; do cat "$f"; done <<<"$files" \
+            | sed -n 's/^[[:space:]]*default_realm[[:space:]]*=[[:space:]]*\([^[:space:]#;]*\).*/\1/p' | head -n 1)
+        if [ -n "$realm" ]; then
+            note "" "krb5: default_realm = $realm"
+        else
+            note "$C_DIM" "krb5: no default_realm (kinit needs user@REALM)"
+        fi
+    fi
+    if probe klist -s >/dev/null 2>&1; then
+        note "" "krb5: ticket valid"
+    else
+        note "$C_DIM" "krb5: no ticket (kinit user@REALM, or :SqlKinit in nvim)"
+    fi
+    if [ "${STATUS[sqlcmd-odbc]:-}" != ok ]; then
+        note "$C_YEL" "WARN: klist found but no ODBC sqlcmd: Windows/Kerberos auth (-E) needs mssql-tools18 (go-sqlcmd falls back to NTLM)"
+        WARNINGS=$((WARNINGS + 1))
+    fi
 }
 
 container_section() {
