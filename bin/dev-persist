@@ -5,10 +5,11 @@
 #        dev-persist restore [--auto] [--dry-run] [--file PATH] [SESSION...]
 #        dev-persist status | clear
 #   save      snapshot every session: windows (index, name, layout, active, zoom), panes (cwd,
-#             active), `dev` hooks (@dev_* options, DEV_* session env, pane @dev_role) and what
-#             to restart: the session's nvims (dev-nvim's editor / --role instances), a running
-#             agent in the agent pane, an nvim started from a shell. Other programs (servers,
-#             ssh, ...) and scrollback are not saved; their panes come back as shells in the cwd.
+#             active), `dev` hooks (@dev_* options, DEV_* and CLAUDE_CODE_AUTO_CONNECT_IDE
+#             session env, pane @dev_role) and what to restart: the session's nvims (dev-nvim's
+#             editor / --role instances), a running agent in the agent pane, an nvim started
+#             from a shell. Other programs (servers, ssh, ...) and scrollback are not saved;
+#             their panes come back as shells in the cwd.
 #     --debounce N  (tmux hooks) save N seconds after the last of a burst of calls
 #     --throttle N  (status-right #()) save only if the snapshot is older than N seconds
 #   restore   recreate saved sessions that don't exist (exact name match); existing ones are
@@ -33,6 +34,8 @@
 #     at save time: `claude --continue` for claude (reopens its last conversation in that
 #     directory), any other agent is started again with its saved arguments. Nothing is
 #     started when DEV_AGENT_CMD is set to empty (no agents wanted).
+#     Restored dev sessions get CLAUDE_CODE_AUTO_CONNECT_IDE (saved value, else true), so the
+#     restored claude reconnects to the restored main nvim (nvim/lua/myconfig/plugins/claude.lua).
 #   nvim run from a shell: typed back in with the same arguments (e.g. its --listen socket).
 #
 # Files: $DEV_PERSIST_DIR (default ${XDG_STATE_HOME:-~/.local/state}/dev-persist)/<server>.tsv,
@@ -228,7 +231,7 @@ snapshot() {
             printf 'O\t%s\t%s\t%s\n' "$s" "$o" "$v"
         done
         tmux show-environment -t "=$s" 2>/dev/null | while IFS= read -r v; do
-            [[ $v =~ ^DEV_[A-Za-z0-9_]*= ]] || continue
+            [[ $v =~ ^(DEV_[A-Za-z0-9_]*|CLAUDE_CODE_AUTO_CONNECT_IDE)= ]] || continue
             case "$v" in *"$TAB"*) continue ;; esac
             printf 'E\t%s\t%s\t%s\n' "$s" "${v%%=*}" "${v#*=}"
         done
@@ -399,6 +402,10 @@ do_restore() {
         local -a envargs=() wl=()
         local kv first_w="" active_w="" created=0 sw sh
         while IFS= read -r kv; do [ -n "$kv" ] && envargs+=(-e "$kv"); done <<<"${senv[$s]:-}"
+        # Dev sessions saved before bin/dev set it: claude auto-connects to the main nvim.
+        if [[ $NL${senv[$s]:-} == *"${NL}DEV_ROOT="* && $NL${senv[$s]:-} != *"${NL}CLAUDE_CODE_AUTO_CONNECT_IDE="* ]]; then
+            envargs+=(-e "CLAUDE_CODE_AUTO_CONNECT_IDE=${CLAUDE_CODE_AUTO_CONNECT_IDE:-true}")
+        fi
         for line in "${wins[@]}"; do split "$line"; [ "${F[1]}" = "$s" ] && wl+=("$line"); done
         [ ${#wl[@]} -gt 0 ] || continue
 

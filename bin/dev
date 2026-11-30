@@ -35,6 +35,13 @@
 #   session options  @dev_root, @dev_agent_pane, @dev_nvim_pane, @dev_nvim_socket
 #   pane option      @dev_role = agent | shell | editor
 #
+# Claude Code bridge: the session env also has CLAUDE_CODE_AUTO_CONNECT_IDE=true (unless the
+# caller set it, e.g. to false), so `claude` in any pane of the session connects to the main
+# nvim by itself (claudecode.nvim, see nvim/lua/myconfig/plugins/claude.lua). After restarting
+# the main nvim, run /ide in claude. bin/dev-persist restores the variable after a reboot
+# (and adds it to sessions saved without it). For a running older session, recreate it or:
+#   tmux set-environment -t =NAME CLAUDE_CODE_AUTO_CONNECT_IDE true   (then restart claude)
+#
 # WSL2: works as on native Linux. Without systemd XDG_RUNTIME_DIR may be unset; dev-nvim
 # then uses ${TMPDIR:-/tmp}/nvim-dev-<uid>/. Keep repos inside the distro (~/...), not
 # /mnt/c: they work there but git and LSPs are slow. Needs tmux >= 3.3, fzf, nvim, bash.
@@ -170,7 +177,8 @@ if ! exists "$name"; then
     fi
 
     apane=$(tmux new-session -d -P -F '#{pane_id}' -s "$name" -n work -c "$dir" "${size[@]}" \
-        -e "DEV_SESSION=$name" -e "DEV_ROOT=$dir" -e "DEV_NVIM_SOCKET=$sock") \
+        -e "DEV_SESSION=$name" -e "DEV_ROOT=$dir" -e "DEV_NVIM_SOCKET=$sock" \
+        -e "CLAUDE_CODE_AUTO_CONNECT_IDE=${CLAUDE_CODE_AUTO_CONNECT_IDE:-true}") \
         || die "tmux new-session failed"
     tmux set-option -t "=$name:" @dev_root "$dir" \; \
         set-option -t "=$name:" @dev_agent_pane "$apane" \; \

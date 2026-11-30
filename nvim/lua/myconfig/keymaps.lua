@@ -5,6 +5,7 @@
 -- Debugger keys (F5, F6, F9-F11 and their Shift/Ctrl forms, <leader>d...) are defined in
 -- myconfig/dap.lua.
 -- .NET keys (<leader>n...) are defined in myconfig/dotnet.lua.
+-- Agent bridge keys (<leader>a...: as/ab/af/aa/ad) are defined in plugins/claude.lua.
 local map = vim.keymap.set
 
 local function opts(desc)
