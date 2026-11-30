@@ -17,6 +17,11 @@
 -- Building blocks (resolve / in_tmux / tmux_popup / float_term) are exported so more
 -- helpers can be layered on top without duplicating the tmux-vs-float logic. M.run runs a
 -- helper script in the background without a popup (e.g. <leader>S -> bin/dev-sql).
+--
+-- float_term / open return a handle { buf, win, job, close = fn } for a float (nil for a tmux
+-- popup or on failure). handle.close() stops the job and closes the float right away, back in
+-- the previous window, without the deferred refocus of the normal exit path (myconfig.git uses
+-- it to close lazygit before opening a diff).
 local M = {}
 
 local function notify_error(msg)
@@ -86,6 +91,7 @@ function M.tmux_popup(argv, opts)
 end
 
 --- Run argv in a centred floating terminal; the float and its buffer go away when argv exits.
+---@return { buf: integer, win: integer, job: integer, close: fun() }|nil
 function M.float_term(argv, opts)
   local prev_win = vim.api.nvim_get_current_win()
   local width = math.max(20, math.floor(vim.o.columns * (opts.width or 0.9)))
@@ -102,20 +108,26 @@ function M.float_term(argv, opts)
     title = " " .. opts.title .. " ",
     title_pos = "center",
   })
+  local closed = false
+  local function close()
+    if closed then
+      return
+    end
+    closed = true
+    if vim.api.nvim_win_is_valid(win) then
+      vim.api.nvim_win_close(win, true)
+    end
+    if vim.api.nvim_buf_is_valid(buf) then
+      vim.api.nvim_buf_delete(buf, { force = true })
+    end
+    if vim.api.nvim_win_is_valid(prev_win) then
+      vim.api.nvim_set_current_win(prev_win)
+    end
+  end
   local job_opts = {
     cwd = opts.cwd,
     on_exit = function()
-      vim.schedule(function()
-        if vim.api.nvim_win_is_valid(win) then
-          vim.api.nvim_win_close(win, true)
-        end
-        if vim.api.nvim_buf_is_valid(buf) then
-          vim.api.nvim_buf_delete(buf, { force = true })
-        end
-        if vim.api.nvim_win_is_valid(prev_win) then
-          vim.api.nvim_set_current_win(prev_win)
-        end
-      end)
+      vim.schedule(close)
     end,
   }
   local ok, job
@@ -131,6 +143,17 @@ function M.float_term(argv, opts)
     return
   end
   vim.cmd.startinsert()
+  return {
+    buf = buf,
+    win = win,
+    job = job,
+    close = function()
+      if not closed then
+        pcall(vim.fn.jobstop, job)
+        close()
+      end
+    end,
+  }
 end
 
 --- Run CMD (argv list; CMD[1] is looked up with M.resolve) in the background, without a
@@ -175,7 +198,7 @@ function M.open(cmd, opts)
   if M.in_tmux() then
     M.tmux_popup(argv, opts)
   else
-    M.float_term(argv, opts)
+    return M.float_term(argv, opts)
   end
 end
 

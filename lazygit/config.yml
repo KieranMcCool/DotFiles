@@ -1,0 +1,66 @@
+# lazygit config for the dev workspace git popup (prefix+G / nvim <leader>G).
+#
+# Loaded ONLY through bin/dev-lazygit, which runs lazygit with
+#   LG_CONFIG_FILE=<your config>,lazygit/config.yml,lazygit/catppuccin-mocha.yml[,overrides]
+# (later files win; lists such as customCommands are replaced, not merged). <your config> is
+# $LG_CONFIG_FILE if you set it, else ~/.config/lazygit/config.yml (or $CONFIG_DIR/config.yml)
+# if it exists: its settings apply, but the keys below win. Put personal customCommands here
+# too, or they are dropped inside the popup. Plain `lazygit` in a shell ignores this file.
+#
+# Keys added / routed (everything else is lazygit's default, e.g. Enter = stage hunks/lines,
+# d and x = discard, branch/pull/push/rebase/cherry-pick flows):
+#   V  (files panel)  open the selected file's (or directory's) diff in diffview.nvim in the
+#                     session's main nvim (window `editor`, started if needed), switch to it
+#                     and close the popup. V is unbound in lazygit's files context (v is
+#                     range select; d stays discard).
+#   e  (lazygit's own "edit file")  opens the file in the session's main nvim instead of a
+#                     nested editor (os.edit below), then closes the popup.
+#   clipboard copies (y menu, ctrl+o) go through tmux / nvim / OSC52 (works on WSL2 and
+#                     over SSH without xclip/wl-copy).
+# Outside tmux (nvim <leader>G float) the same keys target the nvim that opened the float.
+#
+# All hooks call "$DEV_LAZYGIT" (= bin/dev-lazygit, exported by it) and the pager reads
+# "$DEV_LAZYGIT_DELTA_CONFIG" (= git/delta.gitconfig): no absolute paths in this file.
+#
+# The pager is given in all three schemas lazygit has used (git.paging <= 0.55, git.pagers
+# 0.56-0.63, git.diffRenderers >= 0.64): each version reads its own key and ignores the others,
+# and because the newest key is present lazygit never migrates (= rewrites) this file.
+# Cycle inline / side-by-side with `|`. Needs lazygit >= 0.43.
+
+notARepository: quit
+
+os:
+  edit: '"$DEV_LAZYGIT" --edit {{filename}}'
+  editAtLine: '"$DEV_LAZYGIT" --edit-at {{line}} {{filename}}'
+  editAtLineAndWait: '"$DEV_LAZYGIT" --edit-wait {{line}} {{filename}}'
+  openDirInEditor: '"$DEV_LAZYGIT" --edit {{dir}}'
+  # false = run the hand-off without suspending lazygit (dev-lazygit adds an override that
+  # sets it to true when there is no tmux / nvim to hand off to, so a terminal editor works).
+  editInTerminal: false
+  copyToClipboardCmd: '"$DEV_LAZYGIT" --copy {{text}}'
+
+git:
+  paging:
+    colorArg: always
+    pager: delta --paging=never --config "$DEV_LAZYGIT_DELTA_CONFIG"
+  pagers:
+    - colorArg: always
+      pager: delta --paging=never --config "$DEV_LAZYGIT_DELTA_CONFIG"
+    - colorArg: always
+      pager: delta --paging=never --side-by-side --config "$DEV_LAZYGIT_DELTA_CONFIG"
+  diffRenderers:
+    - type: stdinFilter
+      name: delta
+      colorArg: always
+      command: delta --paging=never --config "$DEV_LAZYGIT_DELTA_CONFIG"
+    - type: stdinFilter
+      name: delta side-by-side
+      colorArg: always
+      command: delta --paging=never --side-by-side --config "$DEV_LAZYGIT_DELTA_CONFIG"
+
+customCommands:
+  - key: V
+    context: files
+    command: '"$DEV_LAZYGIT" --diff {{.SelectedPath | quote}}'
+    output: log
+    description: Diff in nvim (diffview)

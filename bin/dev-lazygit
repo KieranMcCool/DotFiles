@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# dev-lazygit: lazygit for the dev workspace (prefix+G / nvim <leader>G), with delta and nvim hand-offs.
+#
+# Usage: dev-lazygit [LAZYGIT-ARGS...]        run lazygit in the current directory's repo
+#        dev-lazygit --diff PATH              (lazygit hooks, see lazygit/config.yml)
+#        dev-lazygit --edit FILE...  |  --edit-at LINE FILE  |  --edit-wait LINE FILE
+#        dev-lazygit --copy TEXT
+#        dev-lazygit --help
+#
+# Config: lazygit runs with LG_CONFIG_FILE = <yours>,<repo>/lazygit/config.yml,
+# <repo>/lazygit/catppuccin-mocha.yml (+ no-delta.yml when delta is missing, + edit-in-terminal.yml
+# in a plain terminal). <yours> = $LG_CONFIG_FILE if set, else $CONFIG_DIR/config.yml or
+# ~/.config/lazygit/config.yml if it exists. Later files win and lists (customCommands) are
+# replaced, so put personal custom commands in lazygit/config.yml. The repo files are read in
+# place (they use current keys only, so lazygit never migrates/rewrites them). A repo path
+# containing a comma cannot be used (LG_CONFIG_FILE is comma-separated).
+# Diffs render through delta with git/delta.gitconfig (`delta --config`); ~/.gitconfig is not
+# touched. Without delta lazygit shows plain git colours.
+#
+# Keys (inside lazygit): V on a file = its diff in diffview.nvim in the session's main nvim;
+# e = edit it there. Both switch to that nvim's window and close the popup. d / x still discard.
+# Where the hand-off goes, decided per call:
+#   tmux popup   ($TMUX_POPUP_CLIENT, set by tmux-popup): `dev-nvim -s <popup client's session>`
+#                (starts the main nvim in window `editor` if needed), then closes the popup
+#   nvim float   ($NVIM: <leader>G outside tmux): the nvim that opened the float; float closes
+#   tmux pane    (dev-lazygit run in a pane): dev-nvim for this session; lazygit stays open
+#   terminal     (no tmux, no nvim): e runs $VISUAL/$EDITOR here; V prints a hint and fails
+# Clipboard (lazygit's copy commands): nvim register + / tmux buffer (forwarded to the terminal
+# with OSC52) / OSC52 to the terminal.
+#
+# WSL2: keep repos on the Linux filesystem (git under /mnt/c is slow and shows CRLF noise in
+# delta) and use the Linux git, not git.exe. The OSC52 clipboard works in Windows Terminal
+# without clip.exe. Popups need tmux >= 3.2; main-nvim sockets follow dev-nvim's rules.
+#
+# Errors are printed and wait for a key (when on a terminal) so a popup does not vanish silently.
+# Exit: lazygit's status; 1 lazygit missing, not a git repository or hand-off failed; 2 usage error.
+
+set -u
+
+SELF=$(readlink -f "$0")
+SELF_DIR=${SELF%/*}
+REPO=${SELF_DIR%/*}
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$SELF"; }
+
+if [ -x "$SELF_DIR/dotfiles-doctor" ]; then doctor=$SELF_DIR/dotfiles-doctor; else doctor=dotfiles-doctor; fi
+
+# Keep messages on screen inside a popup (display-popup -E closes as soon as we exit).
+pause() {
+    if [ -t 0 ] && [ -t 1 ]; then
+        printf '\nPress any key to close...' >&2
+        read -rsn1 _ || true
+        printf '\n' >&2
+    fi
+}
+
+fail() {
+    printf 'dev-lazygit: %s\n' "$1" >&2
+    [ -z "${2:-}" ] || printf "Run '%s' to check your git tools.\n" "$doctor" >&2
+    pause
+    exit 1
+}
+
+# Hook errors: no pause (lazygit shows them in its error popup).
+die() { printf 'dev-lazygit: %s\n' "$1" >&2; exit "${2:-1}"; }
+
+# Where lazygit runs: popup | nvim | pane | plain (see header).
+context() {
+    if [ -n "${TMUX:-}" ] && [ -n "${TMUX_POPUP_CLIENT:-}" ]; then echo popup
+    elif [ -n "${NVIM:-}" ]; then echo nvim
+    elif [ -n "${TMUX:-}" ]; then echo pane
+    else echo plain
+    fi
+}
+
+devnvim() {
+    if [ -x "$SELF_DIR/dev-nvim" ]; then "$SELF_DIR/dev-nvim" "$@"
+    elif command -v dev-nvim >/dev/null 2>&1; then dev-nvim "$@"
+    else die "dev-nvim not found (run ./install.sh install)"
+    fi
+}
+
+# Session shown by the popup's client (the hand-off target in popup mode).
+popup_session() {
+    local s
+    s=$(tmux display-message -p -c "$TMUX_POPUP_CLIENT" '#{session_name}' 2>/dev/null)
+    [ -n "$s" ] || die "cannot find the tmux session of client $TMUX_POPUP_CLIENT"
+    printf '%s\n' "$s"
+}
+
+# Close the popup (and with it lazygit and this script): always the last step.
+close_popup() { tmux display-popup -C -c "$TMUX_POPUP_CLIENT" 2>/dev/null; }
+
+# vq STR: STR as a vimscript single-quoted string literal.
+vq() { local s=${1//\'/\'\'}; printf "'%s'" "$s"; }
+
+# luastr STR: STR as a Lua long-bracket string literal ([==[...]==]).
+luastr() {
+    local eq=""
+    while [[ $1 == *"]$eq]"* ]]; do eq="$eq="; done
+    printf '[%s[%s]%s]' "$eq" "$1" "$eq"
+}
+
+# nvim_handoff ARG...: require("myconfig.git").handoff({ARG...}) in $NVIM (it returns at once
+# and closes the float itself); any output = error text.
+nvim_handoff() {
+    local list="" a out
+    for a in "$@"; do list="$list${list:+, }$(vq "$a")"; done
+    out=$(timeout 5 nvim --clean --headless --server "$NVIM" --remote-expr \
+        "luaeval('require(\"myconfig.git\").handoff(_A)', [$list])" 2>&1) \
+        || die "nvim at \$NVIM did not answer: $out"
+    [ -z "$out" ] || die "$out"
+}
+
+abspath() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac; }
+
+# edit LINE FILE...: open FILEs (the last at LINE; 0 = no line) where the context says.
+edit() {
+    local line=$1 ctx f s lua=""
+    shift
+    [ $# -gt 0 ] || die "missing FILE" 2
+    local files=()
+    for f in "$@"; do files+=("$(abspath "$f")"); done
+    ctx=$(context)
+    case "$ctx" in
+        popup|pane)
+            # myconfig.git.edit, not plain `dev-nvim FILE`: it keeps files out of diffview tabs.
+            local args=()
+            [ "$ctx" = pane ] || { s=$(popup_session) || exit 1; args=(-s "$s"); }
+            for f in "${files[@]}"; do lua="$lua${lua:+, }$(luastr "$f")"; done
+            devnvim "${args[@]}" --cmd "lua require('myconfig.git').edit($line, { $lua })" || exit 1
+            [ "$ctx" = pane ] || close_popup
+            ;;
+        nvim)
+            nvim_handoff edit "$line" "${files[@]}"
+            ;;
+        plain)
+            if [ "$line" -gt 0 ]; then
+                exec "${VISUAL:-${EDITOR:-nvim}}" "+$line" -- "$@"
+            fi
+            exec "${VISUAL:-${EDITOR:-nvim}}" -- "$@"
+            ;;
+    esac
+}
+
+# diff PATH: diffview of PATH (relative to the repo root, where lazygit runs hooks).
+diff_path() {
+    local path=$1 root ctx s
+    root=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository: $PWD"
+    ctx=$(context)
+    case "$ctx" in
+        popup|pane)
+            local args=()
+            [ "$ctx" = pane ] || { s=$(popup_session) || exit 1; args=(-s "$s"); }
+            devnvim "${args[@]}" --cmd \
+                "lua require('myconfig.git').diff($(luastr "$root"), $(luastr "$path"))" || exit 1
+            [ "$ctx" = pane ] || close_popup
+            ;;
+        nvim)
+            nvim_handoff diff "$root" "$path"
+            ;;
+        plain)
+            die "the diffview hand-off needs tmux or nvim; run: nvim -c 'DiffviewOpen -- $path'"
+            ;;
+    esac
+}
+
+copy() {
+    local text=$1
+    case "$(context)" in
+        # base64: the text may span lines, which a --remote-expr string literal cannot.
+        nvim) nvim_handoff copy "$(printf '%s' "$text" | base64 | tr -d '\n')" ;;
+        popup|pane)
+            # -w also sets the terminal clipboard (OSC52, tmux set-clipboard on).
+            printf '%s' "$text" | tmux load-buffer -w - 2>/dev/null \
+                || printf '%s' "$text" | tmux load-buffer - || die "tmux load-buffer failed"
+            ;;
+        plain)
+            printf '\033]52;c;%s\a' "$(printf '%s' "$text" | base64 | tr -d '\n')" >/dev/tty \
+                || die "cannot write to the terminal"
+            ;;
+    esac
+}
+
+case "${1:-}" in
+    --help) usage; exit 0 ;;
+    --diff) [ $# -eq 2 ] || die "usage: dev-lazygit --diff PATH" 2; diff_path "$2"; exit 0 ;;
+    --edit) shift; edit 0 "$@"; exit 0 ;;
+    --edit-at)
+        [ $# -eq 3 ] && [[ $2 =~ ^[0-9]+$ ]] || die "usage: dev-lazygit --edit-at LINE FILE" 2
+        edit "$2" "$3"; exit 0 ;;
+    --edit-wait)
+        # lazygit waits for this edit (e.g. a patch): always a real editor in this terminal.
+        [ $# -eq 3 ] && [[ $2 =~ ^[0-9]+$ ]] || die "usage: dev-lazygit --edit-wait LINE FILE" 2
+        exec "${VISUAL:-${EDITOR:-nvim}}" "+$2" -- "$3" ;;
+    --copy) [ $# -eq 2 ] || die "usage: dev-lazygit --copy TEXT" 2; copy "$2"; exit 0 ;;
+esac    # anything else is passed to lazygit (`lazygit --help` lists its options)
+
+# --- Launch ---------------------------------------------------------------------------
+command -v lazygit >/dev/null 2>&1 || fail "lazygit is not installed." doctor
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail "not a git repository: $PWD"
+
+for f in config.yml catppuccin-mocha.yml; do
+    [ -r "$REPO/lazygit/$f" ] || fail "missing $REPO/lazygit/$f"
+done
+case "$REPO" in *,*) fail "the dotfiles path contains a comma, which LG_CONFIG_FILE cannot hold: $REPO" ;; esac
+
+files=()
+if [ -n "${LG_CONFIG_FILE:-}" ]; then
+    files+=("$LG_CONFIG_FILE")
+else
+    user_cfg=${CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/lazygit}/config.yml
+    [ -f "$user_cfg" ] && files+=("$user_cfg")
+fi
+files+=("$REPO/lazygit/config.yml" "$REPO/lazygit/catppuccin-mocha.yml")
+command -v delta >/dev/null 2>&1 || files+=("$REPO/lazygit/no-delta.yml")
+[ "$(context)" = plain ] && files+=("$REPO/lazygit/edit-in-terminal.yml")
+
+LG_CONFIG_FILE=$(IFS=,; printf '%s' "${files[*]}")
+export LG_CONFIG_FILE DEV_LAZYGIT=$SELF DEV_LAZYGIT_DELTA_CONFIG=$REPO/git/delta.gitconfig
+
+lazygit "$@"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    printf 'dev-lazygit: lazygit exited with status %d\n' "$rc" >&2
+    pause
+fi
+exit "$rc"

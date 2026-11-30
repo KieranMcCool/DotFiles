@@ -1,0 +1,7 @@
+# Added last by bin/dev-lazygit when `delta` is not installed: plain git diff colours
+# instead of a broken pager. Install delta (see bin/dotfiles-doctor) to get it back.
+git:
+  paging:
+    pager: ""
+  pagers: []
+  diffRenderers: []

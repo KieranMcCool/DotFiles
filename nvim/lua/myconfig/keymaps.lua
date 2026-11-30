@@ -1,7 +1,7 @@
 -- Global keymaps. LSP maps are buffer-local (see myconfig.lsp).
--- Reserved for later tickets, do not map here: <leader>G
--- (popup mirror, see "Popups" below), F12 (tmux nested toggle), <C-h>/<C-j>/<C-k>/<C-l>
+-- Reserved for later tickets, do not map here: F12 (tmux nested toggle), <C-h>/<C-j>/<C-k>/<C-l>
 -- (vim-tmux-navigator, plugins/navigator.lua) and <C-\> (remote-send prefix).
+-- Git diff keys (<leader>gd/gq/gh/gH, diffview) are defined in plugins/git.lua.
 -- Debugger keys (F5, F6, F9-F11 and their Shift/Ctrl forms, <leader>d...) are defined in
 -- myconfig/dap.lua.
 -- .NET keys (<leader>n...) are defined in myconfig/dotnet.lua.
@@ -59,6 +59,9 @@ map("n", "<leader>ts", "<cmd>split | terminal<CR>", opts("Terminal in split"))
 map("n", "<leader>D", function()
   require("myconfig.popups").open({ "dev-lazydocker" }, { title = "containers", env = { "DEV_CONTAINER_ENGINE" } })
 end, opts("Containers (lazydocker)"))
+map("n", "<leader>G", function()
+  require("myconfig.git").lazygit()
+end, opts("Git (lazygit)"))
 
 -- SQL scratch workspace (myconfig.sql; mirrors tmux prefix+S). SQL buffers add
 -- <leader>qr (run buffer / selection), <leader>qp (run paragraph), <leader>qc (connection).

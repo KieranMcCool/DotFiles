@@ -51,7 +51,7 @@ TOOLS=(
     "tree-sitter|optional|Editor (#2)|0.25|tree-sitter CLI (nvim-treesitter builds parsers)"
     "cc|optional|Editor (#2)|-|C compiler (nvim-treesitter builds parsers)"
     "fd|optional|Editor (#2)|-|fast file finder (telescope find_files)"
-    "lazygit|optional|Git (#7)|-|git popup prefix+G"
+    "lazygit|optional|Git (#7)|0.43|git popup prefix+G"
     "delta|optional|Git (#7)|-|diff pager for lazygit/git"
     "lazydocker|optional|Containers (#6)|-|container popup prefix+D"
     "docker|optional|Containers (#6)|-|container engine"

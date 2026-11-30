@@ -1,0 +1,5 @@
+# Added last by bin/dev-lazygit when it runs outside tmux and outside nvim: there is no
+# session nvim to hand files to, so `e` runs $VISUAL/$EDITOR in this terminal and lazygit
+# must suspend while it does.
+os:
+  editInTerminal: true
