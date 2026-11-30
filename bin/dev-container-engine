@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# dev-container-engine: decide which container engine the dev workspace wrappers use.
+#
+# Shared by dotfiles-doctor and the container popup / attach wrappers so they never disagree.
+# Read-only: it never starts services, sockets or daemons.
+#
+# Usage: dev-container-engine [--env | --explain]
+#   (no args)  print "docker" or "podman"
+#   --env      print shell exports for eval:  eval "$(dev-container-engine --env)"
+#                export DEV_CONTAINER_ENGINE=<engine>
+#                export DOCKER_HOST=unix://<podman socket>   (podman only, for lazydocker etc.)
+#   --explain  print a human-readable "engine: ..." line (used by dotfiles-doctor)
+#
+# Selection order:
+#   1. $DEV_CONTAINER_ENGINE=docker|podman forces that engine (its CLI must be installed).
+#   2. docker, if the docker CLI exists, is not the podman-docker shim, and `docker info` answers.
+#   3. podman, if installed (socket: ${XDG_RUNTIME_DIR:-/run/user/$UID}/podman/podman.sock).
+#   4. none.
+#
+# Exit: 0 engine chosen, 1 no usable engine (or forced engine not installed), 2 usage error or
+#       invalid DEV_CONTAINER_ENGINE value.
+
+set -u
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
+
+mode=pick
+case "${1:-}" in
+    "") ;;
+    --env) mode="env" ;;
+    --explain) mode=explain ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+podman_socket() {
+    printf '%s/podman/podman.sock\n' "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+}
+
+# docker --version on the podman-docker shim reports "podman version ...".
+docker_is_podman_shim() {
+    timeout 3 docker --version 2>&1 | grep -qi podman
+}
+
+docker_reachable() {
+    timeout 3 docker info >/dev/null 2>&1
+}
+
+engine=""
+reason=""
+
+if [ -n "${DEV_CONTAINER_ENGINE:-}" ]; then
+    case "$DEV_CONTAINER_ENGINE" in
+        docker|podman) ;;
+        *)
+            echo "dev-container-engine: invalid DEV_CONTAINER_ENGINE='$DEV_CONTAINER_ENGINE' (expected docker or podman)" >&2
+            exit 2
+            ;;
+    esac
+    if ! command -v "$DEV_CONTAINER_ENGINE" >/dev/null 2>&1; then
+        echo "dev-container-engine: DEV_CONTAINER_ENGINE=$DEV_CONTAINER_ENGINE but '$DEV_CONTAINER_ENGINE' is not installed" >&2
+        [ "$mode" = explain ] && echo "engine: none (DEV_CONTAINER_ENGINE=$DEV_CONTAINER_ENGINE but it is not installed)"
+        exit 1
+    fi
+    engine=$DEV_CONTAINER_ENGINE
+    reason="forced by DEV_CONTAINER_ENGINE=$engine"
+    if [ "$engine" = docker ] && ! docker_reachable; then
+        reason="$reason; WARNING: docker daemon not reachable"
+    fi
+elif command -v docker >/dev/null 2>&1 && ! docker_is_podman_shim && docker_reachable; then
+    engine=docker
+    reason="daemon reachable"
+elif command -v podman >/dev/null 2>&1; then
+    engine=podman
+    if command -v docker >/dev/null 2>&1; then
+        if docker_is_podman_shim; then
+            reason="docker CLI is the podman-docker shim"
+        else
+            reason="docker installed but daemon not reachable"
+        fi
+    else
+        reason="docker not installed"
+    fi
+else
+    if command -v docker >/dev/null 2>&1; then
+        reason="docker installed but daemon not reachable, podman not installed"
+    else
+        reason="neither docker nor podman installed"
+    fi
+fi
+
+if [ "$engine" = podman ]; then
+    sock=$(podman_socket)
+    if [ -S "$sock" ]; then
+        reason="$reason; socket $sock"
+    else
+        reason="$reason; socket $sock not present yet (lazydocker needs it)"
+    fi
+fi
+
+case "$mode" in
+    pick)
+        if [ -n "$engine" ]; then echo "$engine"; else echo "dev-container-engine: no usable engine ($reason)" >&2; fi
+        ;;
+    env)
+        if [ -n "$engine" ]; then
+            printf 'export DEV_CONTAINER_ENGINE=%q\n' "$engine"
+            [ "$engine" = podman ] && printf 'export DOCKER_HOST=%q\n' "unix://$(podman_socket)"
+        else
+            echo "dev-container-engine: no usable engine ($reason)" >&2
+        fi
+        ;;
+    explain)
+        echo "engine: ${engine:-none} ($reason)"
+        ;;
+esac
+
+[ -n "$engine" ]

@@ -126,12 +126,16 @@ case "$1" in
             manjaro) setup_manjaro ;;
             *) echo "No specific setup for $distro" ;;
         esac
+        echo "Run 'dotfiles-doctor' (or ./install.sh doctor) to check required tools."
         ;;
     cleanup)
         do_cleanup
         ;;
+    doctor)
+        exec "$PWD/bin/dotfiles-doctor" "${@:2}"
+        ;;
     *)
-        echo "Usage: $0 {install|cleanup}"
+        echo "Usage: $0 {install|cleanup|doctor}"
         exit 1
         ;;
 esac

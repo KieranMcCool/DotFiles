@@ -1,0 +1,567 @@
+#!/usr/bin/env bash
+# dotfiles-doctor: read-only check of the tools the tmux + nvim dev workspace uses.
+#
+# Usage: dotfiles-doctor [--all-hints] [--no-color] [-h|--help]
+#   --all-hints  show install hints for every distro family (fedora/ubuntu/arch/alpine) plus WSL
+#                notes, not just the detected one (also the default when the family is unknown)
+#   --no-color   disable colour (also off when stdout is not a TTY or NO_COLOR is set)
+#
+# Exit: 0 all required tools OK (optional misses are only warnings), 1 a required tool is missing or
+#       too old, 2 usage error.
+#
+# Read-only guarantee: this never installs, writes, starts or enables anything (no sudo, no package
+# managers). The only commands it runs are `command -v`, `<tool> --version`/`tmux -V`, `docker info`,
+# `dotnet tool list -g`, `python -B -c 'import debugpy'`, `systemctl --user is-enabled|is-active`
+# and the read-only bin/dev-container-engine helper.
+#
+# To add a check: append a line to TOOLS, optionally define detect_<id> (with "-" mapped to "_"),
+# and add HINT[<id>.<family>] / HINT[<id>.any] / WSL_NOTE[<id>] entries.
+
+set -u
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
+
+ALL_HINTS=0
+USE_COLOR=1
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help) usage; exit 0 ;;
+        --all-hints) ALL_HINTS=1 ;;
+        --no-color) USE_COLOR=0 ;;
+        *) echo "dotfiles-doctor: unknown argument '$arg'" >&2; usage >&2; exit 2 ;;
+    esac
+done
+if [ ! -t 1 ] || [ -n "${NO_COLOR:-}" ]; then USE_COLOR=0; fi
+
+if [ "$USE_COLOR" = 1 ]; then
+    C_RED=$'\e[31m' C_YEL=$'\e[33m' C_GRN=$'\e[32m' C_DIM=$'\e[2m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+else
+    C_RED="" C_YEL="" C_GRN="" C_DIM="" C_BOLD="" C_OFF=""
+fi
+
+# --------------------------------------------------------------------------------------------
+# Tool registry: id|level|group|min_version|purpose
+# --------------------------------------------------------------------------------------------
+TOOLS=(
+    "git|required|Core|-|version control"
+    "tmux|required|Core|3.3|terminal multiplexer (display-popup, popup borders, passthrough)"
+    "nvim|required|Core|0.12|editor"
+    "fzf|required|Core|-|fuzzy picker (dev launcher, popups)"
+    "rg|required|Core|-|ripgrep (telescope live grep)"
+    "lazygit|optional|Git (#7)|-|git popup prefix+G"
+    "delta|optional|Git (#7)|-|diff pager for lazygit/git"
+    "lazydocker|optional|Containers (#6)|-|container popup prefix+D"
+    "docker|optional|Containers (#6)|-|container engine"
+    "podman|optional|Containers (#6)|-|container engine"
+    "psql|optional|SQL (#8)|-|Postgres client"
+    "sqlcmd|optional|SQL (#8)|-|SQL Server client (go-sqlcmd)"
+    "dotnet|optional|.NET (#10/#11)|-|.NET SDK"
+    "easydotnet|optional|.NET (#10/#11)|-|EasyDotnet global tool (easy-dotnet.nvim)"
+    "dncdbg|optional|.NET (#10/#11)|-|.NET debug adapter"
+    "python3|optional|Python (#12)|-|python interpreter"
+    "debugpy|optional|Python (#12)|-|python debug adapter"
+    "node|optional|JS / tooling (#15)|-|Mason LSPs, vscode-js-debug"
+    "js-debug|optional|JS / tooling (#15)|-|vscode-js-debug adapter"
+    "claude|optional|Agent (#14)|-|Claude Code CLI"
+)
+
+# --------------------------------------------------------------------------------------------
+# Install hints. Key: <id>.<family> (fedora|ubuntu|arch|alpine) or <id>.any (fallback used for
+# every family without its own entry). Multiple lines are allowed (separated by \n).
+# --------------------------------------------------------------------------------------------
+declare -A HINT WSL_NOTE
+
+HINT[git.fedora]="sudo dnf install git"
+HINT[git.ubuntu]="sudo apt install git"
+HINT[git.arch]="sudo pacman -S git"
+HINT[git.alpine]="sudo apk add git"
+
+HINT[tmux.fedora]="sudo dnf install tmux"
+HINT[tmux.ubuntu]="sudo apt install tmux   (needs Ubuntu 24.04+; 22.04 ships 3.2a which is too old)"
+HINT[tmux.arch]="sudo pacman -S tmux"
+HINT[tmux.alpine]="sudo apk add tmux"
+
+HINT[nvim.fedora]="sudo dnf install neovim"
+HINT[nvim.ubuntu]="apt's neovim is older than 0.12: install the nvim-linux-<arch>.tar.gz release from
+https://github.com/neovim/neovim/releases (or use the ppa:neovim-ppa/unstable PPA)"
+HINT[nvim.arch]="sudo pacman -S neovim"
+HINT[nvim.alpine]="sudo apk add neovim   (use the edge/community repo if stable is older than 0.12)"
+
+HINT[fzf.fedora]="sudo dnf install fzf"
+HINT[fzf.ubuntu]="sudo apt install fzf"
+HINT[fzf.arch]="sudo pacman -S fzf"
+HINT[fzf.alpine]="sudo apk add fzf"
+
+HINT[rg.fedora]="sudo dnf install ripgrep"
+HINT[rg.ubuntu]="sudo apt install ripgrep"
+HINT[rg.arch]="sudo pacman -S ripgrep"
+HINT[rg.alpine]="sudo apk add ripgrep"
+
+HINT[lazygit.fedora]="sudo dnf install lazygit   (Fedora < 42: sudo dnf copr enable dejan/lazygit first)"
+HINT[lazygit.ubuntu]="sudo apt install lazygit   (Ubuntu 26.04+; older releases: the binary from
+https://github.com/jesseduffield/lazygit/releases)"
+HINT[lazygit.arch]="sudo pacman -S lazygit"
+HINT[lazygit.alpine]="sudo apk add lazygit"
+
+HINT[delta.fedora]="sudo dnf install git-delta"
+HINT[delta.ubuntu]="sudo apt install git-delta   (or the .deb from https://github.com/dandavison/delta/releases)"
+HINT[delta.arch]="sudo pacman -S git-delta"
+HINT[delta.alpine]="sudo apk add delta"
+
+HINT[lazydocker.any]="binary from https://github.com/jesseduffield/lazydocker/releases, or
+curl https://raw.githubusercontent.com/jesseduffield/lazydocker/master/scripts/install_update_linux.sh | bash"
+HINT[lazydocker.arch]="sudo pacman -S lazydocker"
+HINT[lazydocker.alpine]="sudo apk add lazydocker"
+
+HINT[docker.fedora]="sudo dnf install moby-engine docker-cli && sudo systemctl enable --now docker
+(or Docker CE from https://docs.docker.com/engine/install/fedora/); either docker or podman is enough"
+HINT[docker.ubuntu]="sudo apt install docker.io && sudo systemctl enable --now docker   (either docker or podman is enough)"
+HINT[docker.arch]="sudo pacman -S docker && sudo systemctl enable --now docker   (either docker or podman is enough)"
+HINT[docker.alpine]="sudo apk add docker && sudo rc-update add docker && sudo service docker start   (either docker or podman is enough)"
+WSL_NOTE[docker]="Docker Desktop with WSL integration enabled for this distro, or install docker/podman inside the distro (enable systemd first)"
+
+HINT[podman.fedora]="sudo dnf install podman && systemctl --user enable --now podman.socket"
+HINT[podman.ubuntu]="sudo apt install podman && systemctl --user enable --now podman.socket"
+HINT[podman.arch]="sudo pacman -S podman && systemctl --user enable --now podman.socket"
+HINT[podman.alpine]="sudo apk add podman   (no systemd: run 'podman system service --time=0 &' for the socket)"
+WSL_NOTE[podman]="enable systemd ([boot] systemd=true in /etc/wsl.conf, then 'wsl --shutdown') so podman.socket can run"
+
+HINT[psql.fedora]="sudo dnf install postgresql"
+HINT[psql.ubuntu]="sudo apt install postgresql-client"
+HINT[psql.arch]="sudo pacman -S postgresql"
+HINT[psql.alpine]="sudo apk add postgresql-client"
+
+HINT[sqlcmd.any]="go-sqlcmd static binary from https://github.com/microsoft/go-sqlcmd/releases"
+HINT[sqlcmd.fedora]="add the packages.microsoft.com repo, then sudo dnf install sqlcmd (go-sqlcmd), or the
+binary from https://github.com/microsoft/go-sqlcmd/releases"
+HINT[sqlcmd.ubuntu]="add the packages.microsoft.com repo, then sudo apt install sqlcmd (go-sqlcmd), or the
+binary from https://github.com/microsoft/go-sqlcmd/releases"
+
+HINT[dotnet.fedora]="sudo dnf install dotnet-sdk-10.0"
+HINT[dotnet.ubuntu]="sudo apt install dotnet-sdk-10.0"
+HINT[dotnet.arch]="sudo pacman -S dotnet-sdk"
+HINT[dotnet.alpine]="sudo apk add dotnet10-sdk   (recent Alpine/edge; older releases: use dotnet-install.sh below)"
+HINT[dotnet.any]="curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0"
+WSL_NOTE[dotnet]="install the Linux SDK inside WSL; the Windows dotnet.exe on PATH will not work with nvim"
+
+HINT[easydotnet.any]="dotnet tool install -g EasyDotnet   (needs dotnet; ~/.dotnet/tools must be on PATH)"
+
+HINT[dncdbg.any]="download a release from the dncdbg project's GitHub releases page (glibc build; musl
+build on alpine), then put dncdbg on PATH or set DNCDBG_PATH=/path/to/dncdbg"
+
+HINT[python3.fedora]="sudo dnf install python3"
+HINT[python3.ubuntu]="sudo apt install python3 python3-venv"
+HINT[python3.arch]="sudo pacman -S python"
+HINT[python3.alpine]="sudo apk add python3"
+
+HINT[debugpy.any]="python3 -m venv ~/.virtualenvs/debugpy && ~/.virtualenvs/debugpy/bin/pip install debugpy
+(avoids PEP 668 system-pip errors), or :MasonInstall debugpy in nvim"
+
+HINT[node.fedora]="sudo dnf install nodejs npm"
+HINT[node.ubuntu]="sudo apt install nodejs npm"
+HINT[node.arch]="sudo pacman -S nodejs npm"
+HINT[node.alpine]="sudo apk add nodejs npm"
+WSL_NOTE[node]="install node inside WSL; a Windows node/npm on PATH (via /mnt/c) breaks Mason"
+
+HINT[js-debug.any]=":MasonInstall js-debug-adapter in nvim (needs node), or set VSCODE_JS_DEBUG_PATH"
+WSL_NOTE[js-debug]="Chrome debugging on WSL2 is tracked separately (#19)"
+
+HINT[claude.any]="curl -fsSL https://claude.ai/install.sh | bash"
+HINT[claude.alpine]="sudo apk add libgcc libstdc++ ripgrep, then curl -fsSL https://claude.ai/install.sh | bash
+(set USE_BUILTIN_RIPGREP=0)"
+WSL_NOTE[claude]="install inside WSL, not via the Windows npm that is on PATH"
+
+WSL_GENERAL="install every tool inside the WSL distro, not on Windows (Windows binaries leak in via /mnt/c on PATH)
+enable systemd for podman.socket: [boot] systemd=true in /etc/wsl.conf, then 'wsl --shutdown'
+clipboard uses OSC52 (tmux + nvim), so win32yank is not needed
+keep repos on the Linux filesystem (~/...), not /mnt/c, for performance"
+
+FAMILIES=(fedora ubuntu arch alpine)
+
+# --------------------------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------------------------
+SELF=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")
+SELF_DIR=$(dirname "$SELF")
+
+# Run a probe with a time limit and closed stdin. Falls back to running directly without timeout(1).
+probe() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "${PROBE_TIMEOUT:-3}" "$@" </dev/null
+    else
+        "$@" </dev/null
+    fi
+}
+
+# First dotted version number in the first line of input.
+first_version() {
+    head -n 1 | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1
+}
+
+# ver_ge A B: true if version A >= B (numeric, dot-separated, missing parts count as 0).
+ver_ge() {
+    local IFS=. i x y
+    local -a a b
+    read -r -a a <<<"$1"
+    read -r -a b <<<"$2"
+    for ((i = 0; i < ${#a[@]} || i < ${#b[@]}; i++)); do
+        x=${a[i]:-0}; x=${x//[!0-9]/}; x=$((10#${x:-0}))
+        y=${b[i]:-0}; y=${y//[!0-9]/}; y=$((10#${y:-0}))
+        ((x > y)) && return 0
+        ((x < y)) && return 1
+    done
+    return 0
+}
+
+# --------------------------------------------------------------------------------------------
+# Platform detection
+# --------------------------------------------------------------------------------------------
+OS_ID="" OS_LIKE="" OS_NAME="unknown OS"
+# shellcheck source=/dev/null
+if [ -r /etc/os-release ]; then
+    OS_ID=$(. /etc/os-release && echo "${ID:-}")
+    OS_LIKE=$(. /etc/os-release && echo "${ID_LIKE:-}")
+    OS_NAME=$(. /etc/os-release && echo "${PRETTY_NAME:-${NAME:-unknown OS}}")
+fi
+
+FAMILY=unknown
+for w in $OS_ID $OS_LIKE; do
+    case "$w" in
+        fedora|rhel|centos|rocky|almalinux|alma) FAMILY=fedora ;;
+        ubuntu|debian|pop|linuxmint) FAMILY=ubuntu ;;
+        arch|manjaro|endeavouros) FAMILY=arch ;;
+        alpine) FAMILY=alpine ;;
+        *) continue ;;
+    esac
+    break
+done
+
+IS_WSL=0
+if compgen -G '/proc/sys/fs/binfmt_misc/WSLInterop*' >/dev/null 2>&1 \
+    || grep -qi microsoft /proc/version 2>/dev/null \
+    || [ -n "${WSL_DISTRO_NAME:-}" ]; then
+    IS_WSL=1
+fi
+
+[ "$FAMILY" = unknown ] && ALL_HINTS=1
+
+# --------------------------------------------------------------------------------------------
+# Detectors. Each sets FOUND_PATH / FOUND_VER / FOUND_NOTE and returns 0 if found.
+# Tools without a detect_<id> function use detect_generic.
+# --------------------------------------------------------------------------------------------
+detect_generic() {
+    FOUND_PATH=$(command -v "$1" 2>/dev/null) || return 1
+    FOUND_VER=$(probe "$1" --version 2>&1 | first_version)
+    return 0
+}
+
+detect_tmux() {
+    FOUND_PATH=$(command -v tmux 2>/dev/null) || return 1
+    # "tmux 3.8", "tmux 3.5a", "tmux next-3.6"
+    FOUND_VER=$(probe tmux -V 2>&1 | first_version)
+    return 0
+}
+
+detect_docker() {
+    detect_generic docker || return 1
+    probe docker --version 2>&1 | grep -qi podman && FOUND_NOTE="podman-docker shim"
+    return 0
+}
+
+detect_easydotnet() {
+    local store="$HOME/.dotnet/tools/.store/easydotnet" line
+    if [ -d "$store" ]; then
+        FOUND_PATH="$store"
+        # shellcheck disable=SC2012  # version dir names are plain
+        FOUND_VER=$(ls "$store" 2>/dev/null | first_version)
+        return 0
+    fi
+    command -v dotnet >/dev/null 2>&1 || return 1
+    line=$(PROBE_TIMEOUT=10 probe dotnet tool list -g 2>/dev/null | grep -i '^easydotnet[[:space:]]')
+    [ -n "$line" ] || return 1
+    FOUND_PATH="dotnet global tool"
+    FOUND_VER=$(echo "$line" | first_version)
+    return 0
+}
+
+# Not version-probed: running a debug adapter may start it listening on stdio.
+# (#10/#11: if dncdbg gets a fixed install dir, add it here.)
+detect_dncdbg() {
+    if FOUND_PATH=$(command -v dncdbg 2>/dev/null); then
+        return 0
+    fi
+    if [ -n "${DNCDBG_PATH:-}" ] && [ -x "$DNCDBG_PATH" ]; then
+        FOUND_PATH=$DNCDBG_PATH
+        return 0
+    fi
+    return 1
+}
+
+# Lookup order (#12 must use the same): $DEBUGPY_PYTHON, ~/.virtualenvs/debugpy, Mason's
+# debugpy venv, then python3 on PATH. Reports the first interpreter that can import debugpy.
+detect_debugpy() {
+    local py ver
+    local data="${XDG_DATA_HOME:-$HOME/.local/share}"
+    for py in "${DEBUGPY_PYTHON:-}" "$HOME/.virtualenvs/debugpy/bin/python" \
+        "$data/nvim/mason/packages/debugpy/venv/bin/python" "$(command -v python3 2>/dev/null)"; do
+        [ -n "$py" ] && [ -x "$py" ] || continue
+        # -B: don't write .pyc files; cd /: don't pick up a debugpy.py from the cwd.
+        ver=$(cd / && PROBE_TIMEOUT=5 probe "$py" -B -c 'import debugpy; print(debugpy.__version__)' 2>/dev/null) || continue
+        FOUND_PATH=$py
+        FOUND_VER=$(echo "$ver" | first_version)
+        return 0
+    done
+    return 1
+}
+
+detect_js_debug() {
+    local p="${VSCODE_JS_DEBUG_PATH:-}"
+    if [ -n "$p" ] && [ -e "$p" ]; then
+        FOUND_PATH=$p
+        return 0
+    fi
+    p="${XDG_DATA_HOME:-$HOME/.local/share}/nvim/mason/packages/js-debug-adapter"
+    if [ -d "$p" ]; then
+        FOUND_PATH=$p
+        return 0
+    fi
+    return 1
+}
+
+# --------------------------------------------------------------------------------------------
+# Output
+# --------------------------------------------------------------------------------------------
+declare -A STATUS
+REQ_TOTAL=0 REQ_OK=0 OPT_MISSING=0 WARNINGS=0
+FAILED=()
+
+print_hint_block() { # label text
+    local label=$1 text=$2 first=1 line
+    while IFS= read -r line; do
+        if [ $first = 1 ]; then
+            printf '            %s%-7s%s %s\n' "$C_DIM" "$label:" "$C_OFF" "$line"
+            first=0
+        else
+            printf '                    %s\n' "$line"
+        fi
+    done <<<"$text"
+}
+
+show_hints() { # id
+    local id=$1 fam h has_specific=0
+    if [ "$ALL_HINTS" = 1 ]; then
+        for fam in "${FAMILIES[@]}"; do
+            [ -n "${HINT[$id.$fam]:-}" ] && has_specific=1
+        done
+        if [ $has_specific = 0 ] && [ -n "${HINT[$id.any]:-}" ]; then
+            print_hint_block all "${HINT[$id.any]}"
+        else
+            for fam in "${FAMILIES[@]}"; do
+                h=${HINT[$id.$fam]:-${HINT[$id.any]:-}}
+                [ -n "$h" ] && print_hint_block "$fam" "$h"
+            done
+        fi
+    else
+        h=${HINT[$id.$FAMILY]:-${HINT[$id.any]:-}}
+        [ -n "$h" ] && print_hint_block "$FAMILY" "$h"
+    fi
+    if { [ "$IS_WSL" = 1 ] || [ "$ALL_HINTS" = 1 ]; } && [ -n "${WSL_NOTE[$id]:-}" ]; then
+        print_hint_block wsl "${WSL_NOTE[$id]}"
+    fi
+}
+
+row() { # tag colour id version detail
+    local line
+    line=$(printf '  %s[%s]%s  %-12s %-10s %s' "$2" "$1" "$C_OFF" "$3" "$4" "$5")
+    printf '%s\n' "${line%"${line##*[! ]}"}"
+}
+
+note() { # colour text
+    printf '    %s%s%s\n' "$1" "$2" "$C_OFF"
+}
+
+check_tool() { # registry line
+    local id level group min purpose fn tag colour detail ver
+    IFS='|' read -r id level group min purpose <<<"$1"
+    FOUND_PATH="" FOUND_VER="" FOUND_NOTE=""
+    fn="detect_${id//-/_}"
+
+    [ "$level" = required ] && REQ_TOTAL=$((REQ_TOTAL + 1))
+
+    local found=0
+    if declare -F "$fn" >/dev/null; then
+        "$fn" && found=1
+    else
+        detect_generic "$id" && found=1
+    fi
+
+    local problem=""
+    if [ $found = 0 ]; then
+        problem="not found"
+    elif [ "$IS_WSL" = 1 ] && [[ "$FOUND_PATH" == /mnt/* ]]; then
+        problem="resolves to a Windows binary ($FOUND_PATH); install it inside the distro"
+    elif [ "$min" != "-" ]; then
+        if [ -z "$FOUND_VER" ]; then
+            problem="could not determine version (need >= $min)"
+        elif ! ver_ge "$FOUND_VER" "$min"; then
+            problem="too old (need >= $min)"
+        fi
+    fi
+
+    ver=${FOUND_VER:--}
+    if [ -z "$problem" ]; then
+        tag=" OK " colour=$C_GRN
+        detail=""
+        [ "$min" != "-" ] && detail="(>= $min)"
+        [ -n "$FOUND_NOTE" ] && detail="$detail ($FOUND_NOTE)"
+        STATUS[$id]=ok
+        [ "$level" = required ] && REQ_OK=$((REQ_OK + 1))
+        row "$tag" "$colour" "$id" "$ver" "${detail# }"
+        return
+    fi
+
+    if [ $found = 0 ]; then ver=""; fi
+    if [ "$level" = required ] && [[ "$problem" != "could not determine"* ]]; then
+        tag="FAIL" colour=$C_RED
+        STATUS[$id]=fail
+        FAILED+=("$id")
+    elif [ $found = 0 ]; then
+        tag="MISS" colour=$C_YEL
+        STATUS[$id]=miss
+        OPT_MISSING=$((OPT_MISSING + 1))
+    else
+        tag="WARN" colour=$C_YEL
+        STATUS[$id]=warn
+        WARNINGS=$((WARNINGS + 1))
+        [ "$level" = required ] && REQ_OK=$((REQ_OK + 1))
+    fi
+    if [ $found = 0 ]; then
+        row "$tag" "$colour" "$id" "" "$purpose"
+    else
+        row "$tag" "$colour" "$id" "$ver" "$problem"
+    fi
+    show_hints "$id"
+}
+
+# ---- group rules, run after the last tool of a group ----
+group_rules() { # group
+    case "$1" in
+        SQL*)
+            if [ "${STATUS[psql]:-}" != ok ] && [ "${STATUS[sqlcmd]:-}" != ok ]; then
+                note "$C_YEL" "WARN: need at least one of psql/sqlcmd for the SQL workspace (#8)"
+                WARNINGS=$((WARNINGS + 1))
+            fi
+            ;;
+        Containers*) container_section ;;
+    esac
+}
+
+container_section() {
+    local engine_helper explain sock err
+    engine_helper="$SELF_DIR/dev-container-engine"
+    [ -x "$engine_helper" ] || engine_helper=$(command -v dev-container-engine 2>/dev/null)
+
+    # Which engine the wrappers will pick.
+    if [ -n "$engine_helper" ]; then
+        explain=$("$engine_helper" --explain 2>/dev/null)
+        [ -n "$explain" ] || explain="engine: none ($("$engine_helper" --explain 2>&1 >/dev/null))"
+    else
+        explain="engine: unknown (dev-container-engine helper not found next to dotfiles-doctor or on PATH)"
+    fi
+    if [[ "$explain" == "engine: none"* || "$explain" == "engine: unknown"* || "$explain" == *WARNING* ]]; then
+        note "$C_YEL" "$explain"
+        WARNINGS=$((WARNINGS + 1))
+    else
+        note "" "$explain"
+    fi
+    if [ -n "${DEV_CONTAINER_ENGINE:-}" ]; then
+        note "$C_DIM" "(DEV_CONTAINER_ENGINE=$DEV_CONTAINER_ENGINE is overriding auto-detection)"
+    else
+        note "$C_DIM" "(override with DEV_CONTAINER_ENGINE=docker|podman)"
+    fi
+
+    # Docker daemon status.
+    if [ "${STATUS[docker]:-}" = ok ] || [ "${STATUS[docker]:-}" = warn ]; then
+        if [ "${FOUND_NOTE_DOCKER:-}" = shim ]; then
+            note "" "docker daemon: n/a (docker CLI is the podman-docker shim)"
+        elif probe docker info >/dev/null 2>&1; then
+            note "" "docker daemon: reachable"
+        else
+            err=$(probe docker info 2>&1 >/dev/null | tail -n 1)
+            if echo "$err" | grep -qi 'permission denied'; then
+                note "$C_YEL" "docker daemon: permission denied  ->  sudo usermod -aG docker \$USER, then log out/in"
+            else
+                note "$C_YEL" "docker daemon: not reachable  ->  sudo systemctl enable --now docker (alpine: sudo service docker start)"
+            fi
+        fi
+    else
+        note "$C_DIM" "docker daemon: n/a (docker not installed)"
+    fi
+
+    # Podman socket status.
+    if [ "${STATUS[podman]:-}" != ok ] && [ "${STATUS[podman]:-}" != warn ]; then
+        note "$C_DIM" "podman.socket: n/a (podman not installed)"
+        return
+    fi
+    sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock"
+    local sock_state="socket file absent"
+    [ -S "$sock" ] && sock_state="socket file present"
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+        local enabled active
+        enabled=$(probe systemctl --user is-enabled podman.socket 2>/dev/null); enabled=${enabled:-unknown}
+        active=$(probe systemctl --user is-active podman.socket 2>/dev/null); active=${active:-unknown}
+        if [ "$active" = active ] && [ "$enabled" = enabled ]; then
+            note "" "podman.socket: enabled, active ($sock_state: $sock)"
+        else
+            note "$C_YEL" "podman.socket: $enabled, $active ($sock_state)  ->  systemctl --user enable --now podman.socket"
+            [[ "$explain" == "engine: podman"* ]] && WARNINGS=$((WARNINGS + 1))
+        fi
+    else
+        if [ -S "$sock" ]; then
+            note "" "podman.socket: no systemd; $sock_state: $sock"
+        else
+            note "$C_YEL" "podman.socket: no systemd on this host ($sock_state)  ->  podman system service --time=0 unix://$sock &"
+            [ "$IS_WSL" = 1 ] && note "$C_DIM" "  (WSL: or enable systemd with [boot] systemd=true in /etc/wsl.conf)"
+            [[ "$explain" == "engine: podman"* ]] && WARNINGS=$((WARNINGS + 1))
+        fi
+    fi
+}
+
+# --------------------------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------------------------
+env_desc="native Linux"
+[ "$IS_WSL" = 1 ] && env_desc="WSL"
+echo "${C_BOLD}dotfiles-doctor${C_OFF}: $FAMILY family ($OS_NAME), $env_desc"
+
+current_group=""
+for entry in "${TOOLS[@]}"; do
+    IFS='|' read -r _id level group _rest <<<"$entry"
+    if [ "$group" != "$current_group" ]; then
+        [ -n "$current_group" ] && group_rules "$current_group"
+        current_group=$group
+        printf '\n%s%s%s %s(%s)%s\n' "$C_BOLD" "$group" "$C_OFF" "$C_DIM" "$level" "$C_OFF"
+    fi
+    check_tool "$entry"
+    [ "$_id" = docker ] && [ "$FOUND_NOTE" = "podman-docker shim" ] && FOUND_NOTE_DOCKER=shim
+done
+[ -n "$current_group" ] && group_rules "$current_group"
+
+if [ "$IS_WSL" = 1 ] || [ "$ALL_HINTS" = 1 ]; then
+    printf '\n%sWSL notes%s\n' "$C_BOLD" "$C_OFF"
+    while IFS= read -r line; do printf '  - %s\n' "$line"; done <<<"$WSL_GENERAL"
+fi
+
+echo
+summary="Summary: required $REQ_OK/$REQ_TOTAL OK; optional $OPT_MISSING missing, $WARNINGS warning(s)."
+if [ ${#FAILED[@]} -gt 0 ]; then
+    echo "${C_RED}${summary}${C_OFF}"
+    echo "${C_RED}FAIL: required tool(s) missing or too old: ${FAILED[*]}${C_OFF}"
+else
+    echo "${C_GRN}${summary}${C_OFF}"
+fi
+if [ "$ALL_HINTS" = 0 ] && { [ ${#FAILED[@]} -gt 0 ] || [ $OPT_MISSING -gt 0 ]; }; then
+    echo "${C_DIM}(run with --all-hints for every distro family and WSL notes)${C_OFF}"
+fi
+
+[ ${#FAILED[@]} -eq 0 ]
