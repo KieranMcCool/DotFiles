@@ -55,6 +55,7 @@ do_symlinks() {
     ensure_owned_dir "$HOME/.claude"
     ensure_owned_dir "$HOME/.claude/skills"
     ensure_owned_dir "$HOME/.claude/agents"
+    ln -sf "$PWD/claude/scripts" "$HOME/.claude/scripts"
     for f in "$HOME/.claude/skills"/*; do
         [ -L "$f" ] || continue
         [[ "$(readlink "$f")" == "$PWD/claude/skills/"* ]] && [ ! -e "$f" ] && rm "$f"
@@ -80,6 +81,7 @@ do_cleanup() {
     echo "Removing symlinks..."
     rm -f "$HOME/.bashrc" "$HOME/.bash_aliases" "$HOME/.zshrc" "$HOME/.cronfile" "$HOME/.tmux.conf"
     rm -rf "$HOME/.config/nvim"
+    rm -f "$HOME/.claude/scripts"
     rm -f "$HOME/.bashrc_private" "$HOME/.bash_aliases_private" "$HOME/.zshrc_private"
     
     for f in "$PWD/bin"/*; do
