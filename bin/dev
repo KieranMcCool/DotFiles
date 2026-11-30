@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# dev: open a project as a tmux "dev session" (agent pane + shells + main nvim), or go back to it.
+#
+# Usage: dev [-d|--detach] [--no-agent] [DIR]
+#   DIR           project directory (default: fzf picker over git repos under $DEV_REPO_ROOTS)
+#   -d, --detach  create/ensure the session but don't attach or switch to it
+#   --no-agent    don't start the agent command in the agent pane
+#
+# If a dev session for DIR already exists it is reused: attach (outside tmux) or
+# switch-client (inside tmux); nothing is recreated. A new session is laid out as:
+#   window 1 "work":   agent pane (left, ~65%) | two stacked shells (right)
+#   window 2 "editor": main nvim, listening on $XDG_RUNTIME_DIR/nvim-<session>.sock
+#                      (see dev-nvim, which owns that convention and restarts it on demand)
+# All panes start in DIR. The agent pane is a normal shell with the agent command typed
+# into it, so the shell remains when the agent exits.
+#
+# Session name: basename of DIR with chars outside [A-Za-z0-9_-] turned into _
+# (my.app -> my_app). If that name belongs to a dev session of another directory, it
+# becomes <name>-<parent dir> (then -2, -3, ...). A session already opened for DIR under
+# any name (e.g. after prefix $ rename) is reused. A plain tmux session with the same name
+# that dev didn't create is simply attached to, unchanged.
+#
+# Environment:
+#   DEV_REPO_ROOTS  colon-separated dirs searched (2 levels deep) for git repos by the picker
+#                   (default ~/Documents/repos:~/repos:~/src:~/code:~/projects)
+#   DEV_AGENT_CMD   agent command typed into the agent pane (default: claude, if installed;
+#                   set to empty for none, or e.g. DEV_AGENT_CMD=codex)
+#   DEV_FZF_OPTS    extra fzf options for the picker
+#
+# Hooks for other tools (set on every dev session):
+#   session env      DEV_SESSION, DEV_ROOT, DEV_NVIM_SOCKET (seen by all panes, popups, nvim)
+#   session options  @dev_root, @dev_agent_pane, @dev_nvim_pane, @dev_nvim_socket
+#   pane option      @dev_role = agent | shell | editor
+#
+# WSL2: works as on native Linux. Without systemd XDG_RUNTIME_DIR may be unset; dev-nvim
+# then uses ${TMPDIR:-/tmp}/nvim-dev-<uid>/. Keep repos inside the distro (~/...), not
+# /mnt/c: they work there but git and LSPs are slow. Needs tmux >= 3.3, fzf, nvim, bash.
+#
+# Exit: 0 ok, 1 runtime error (no repos found, tmux failure, nvim failed to start),
+#       2 usage error / bad DIR, 130 picker cancelled.
+
+set -u
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
+die() { echo "dev: $1" >&2; exit "${2:-1}"; }
+
+detach=0 agent=1 target=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -d|--detach) detach=1; shift ;;
+        --no-agent) agent=0; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; break ;;
+        -*) echo "dev: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+        *) break ;;
+    esac
+done
+if [ $# -gt 1 ]; then echo "dev: too many arguments" >&2; usage >&2; exit 2; fi
+[ $# -eq 1 ] && target=$1
+
+command -v tmux >/dev/null 2>&1 || die "tmux not found"
+# Call our sibling, even when ~/.bin isn't on PATH.
+dev_nvim="$(dirname -- "$(readlink -f -- "$0")")/dev-nvim"
+[ -x "$dev_nvim" ] || dev_nvim=dev-nvim
+
+# --- Pick the directory ---------------------------------------------------------------
+roots=${DEV_REPO_ROOTS:-$HOME/Documents/repos:$HOME/repos:$HOME/src:$HOME/code:$HOME/projects}
+
+candidates() {
+    local r
+    local -a list
+    IFS=: read -ra list <<<"$roots"
+    for r in "${list[@]}"; do
+        [ -n "$r" ] && [ -d "$r" ] || continue
+        r=$(cd -- "$r" && pwd -P) || continue
+        [ -e "$r/.git" ] && printf '%s\n' "$r"
+        # .git dir or file (worktrees, submodules); no fd dependency.
+        find "$r" -mindepth 2 -maxdepth 3 -name .git -prune -print 2>/dev/null | sed 's|/\.git$||'
+    done | sort -u
+}
+
+if [ -z "$target" ]; then
+    command -v fzf >/dev/null 2>&1 || die "fzf not found; pass DIR" 2
+    list=$(candidates)
+    [ -n "$list" ] || die "no git repos found under $roots (set DEV_REPO_ROOTS)"
+    { : >/dev/tty; } 2>/dev/null || die "no terminal for the picker; pass DIR" 2
+    # Lines are "<path><TAB><path with ~>": fzf shows field 2, we keep field 1.
+    fzf_args=(--prompt 'dev> ' --delimiter '\t' --with-nth 2
+        --preview 'git -C {1} log --oneline -8 2>/dev/null' --preview-window 'right,50%')
+    # --scheme needs fzf >= 0.36 (unknown options exit 2).
+    fzf --scheme=path --filter x </dev/null >/dev/null 2>&1
+    [ $? -eq 2 ] || fzf_args+=(--scheme=path)
+    target=$(printf '%s\n' "$list" | awk -v h="$HOME" '{ s = $0
+            if (h != "" && index(s, h "/") == 1) s = "~" substr(s, length(h) + 1)
+            print $0 "\t" s }' \
+        | FZF_DEFAULT_OPTS="${FZF_DEFAULT_OPTS:-} ${DEV_FZF_OPTS:-}" fzf "${fzf_args[@]}") \
+        || exit 130
+    target=${target%%$'\t'*}
+    [ -n "$target" ] || exit 130
+fi
+[ -d "$target" ] || die "not a directory: $target" 2
+dir=$(cd -- "$target" && pwd -P) || die "cannot enter $target" 2
+
+# --- Session name -----------------------------------------------------------------------
+sanitize() { local s=${1//[^A-Za-z0-9_-]/_}; printf '%s\n' "${s:-_}"; }
+exists() { tmux has-session -t "=$1" 2>/dev/null; }
+root_of() { tmux show-options -qv -t "=$1:" @dev_root 2>/dev/null; }
+
+# usable NAME: 0 = free or already ours/plain (use it), 1 = taken by another dev dir.
+usable() {
+    exists "$1" || return 0
+    local r
+    r=$(root_of "$1")
+    [ -z "$r" ] || [ "$r" = "$dir" ]
+}
+
+# A session already opened for this dir (possibly renamed) wins.
+name=$(tmux list-sessions -F '#{@dev_root}	#{session_name}' 2>/dev/null \
+    | awk -F '\t' -v d="$dir" '$1 == d { print $2; exit }')
+if [ -z "$name" ]; then
+    base=$(sanitize "$(basename -- "$dir")")
+    name=$base
+    if ! usable "$name"; then
+        name="$base-$(sanitize "$(basename -- "$(dirname -- "$dir")")")"
+        stem=$name i=2
+        while ! usable "$name"; do name="$stem-$i"; i=$((i + 1)); done
+    fi
+fi
+
+# --- Create ----------------------------------------------------------------------------
+# wait_for_prompt PANE: wait (<= 3s) until the shell has printed something, so typed
+# input isn't racing shell startup (rc files that flush or read the terminal).
+wait_for_prompt() {
+    local i
+    for ((i = 0; i < 30; i++)); do
+        tmux capture-pane -p -t "$1" 2>/dev/null | grep -q '[^[:space:]]' && return 0
+        sleep 0.1
+    done
+    return 0
+}
+
+status=0
+if ! exists "$name"; then
+    sock=$("$dev_nvim" --socket -s "$name") || exit 1
+
+    if [ "$agent" -eq 1 ]; then
+        if [ -n "${DEV_AGENT_CMD+set}" ]; then agent_cmd=$DEV_AGENT_CMD
+        elif command -v claude >/dev/null 2>&1; then agent_cmd=claude
+        else agent_cmd=""
+        fi
+    else
+        agent_cmd=""
+    fi
+
+    # Create at the real size so the 65/35 split is computed on it.
+    size=()
+    if [ -n "${TMUX:-}" ]; then
+        read -r w h < <(tmux display-message -p ${TMUX_PANE:+-t "$TMUX_PANE"} \
+            '#{window_width} #{window_height}' 2>/dev/null)
+        [ -n "${w:-}" ] && [ -n "${h:-}" ] && size=(-x "$w" -y "$h")
+    elif [ -t 1 ] && w=$(tput cols 2>/dev/null) && h=$(tput lines 2>/dev/null); then
+        size=(-x "$w" -y "$((h > 2 ? h - 1 : h))")
+    fi
+
+    apane=$(tmux new-session -d -P -F '#{pane_id}' -s "$name" -n work -c "$dir" "${size[@]}" \
+        -e "DEV_SESSION=$name" -e "DEV_ROOT=$dir" -e "DEV_NVIM_SOCKET=$sock") \
+        || die "tmux new-session failed"
+    tmux set-option -t "=$name:" @dev_root "$dir" \; \
+        set-option -t "=$name:" @dev_agent_pane "$apane" \; \
+        set-option -t "=$name:" @dev_nvim_socket "$sock"
+    right=$(tmux split-window -h -d -P -F '#{pane_id}' -t "$apane" -l 35% -c "$dir")
+    low=$(tmux split-window -v -d -P -F '#{pane_id}' -t "$right" -l 50% -c "$dir")
+    tmux set-option -p -t "$apane" @dev_role agent \; \
+        set-option -p -t "$right" @dev_role shell \; \
+        set-option -p -t "$low" @dev_role shell \; \
+        select-pane -t "$apane" -T agent
+    # Size unknown (detached, no terminal): tmux doesn't keep proportions when the 80x24
+    # window grows on first attach, so redo the 65% split on the first resize (one-shot hook).
+    if [ ${#size[@]} -eq 0 ]; then
+        tmux set-hook -w -t "$apane" window-resized \
+            "resize-pane -t $apane -x 65% ; set-hook -uw -t $apane window-resized" 2>/dev/null
+    fi
+
+    if ! "$dev_nvim" -s "$name" --start >/dev/null; then
+        echo "dev: main nvim did not start (window 1 is ready; retry with: dev-nvim --start)" >&2
+        status=1
+    fi
+    tmux select-window -t "$apane" \; select-pane -t "$apane"
+
+    if [ -n "$agent_cmd" ]; then
+        wait_for_prompt "$apane"
+        tmux send-keys -t "$apane" -l "$agent_cmd" \; send-keys -t "$apane" Enter
+    fi
+fi
+
+# --- Attach / switch -------------------------------------------------------------------
+[ "$detach" -eq 1 ] && exit $status
+if [ -n "${TMUX:-}" ]; then
+    # Switch the client showing the calling pane (most recently active one), not whichever
+    # client tmux would guess.
+    client=""
+    if [ -n "${TMUX_PANE:-}" ]; then
+        cur=$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null)
+        client=$(tmux list-clients -t "=$cur" -F '#{client_activity} #{client_name}' \
+            2>/dev/null | sort -rn | awk 'NR == 1 { print $2 }')
+    fi
+    tmux switch-client ${client:+-c "$client"} -t "=$name" || exit 1
+    exit $status
+fi
+[ "$status" -eq 0 ] && exec tmux attach-session -t "=$name"
+tmux attach-session -t "=$name"
+echo "dev: main nvim did not start; retry with: dev-nvim -s $name --start" >&2
+exit 1

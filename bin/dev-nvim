@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# dev-nvim: reach (or start) the main nvim of a `dev` tmux session and open files / run commands in it.
+#
+# Usage: dev-nvim [-s SESSION] [--no-focus] [FILE[:LINE[:COL]] ...]
+#        dev-nvim [-s SESSION] --start | --socket | --cmd EXCMD [--no-focus]
+#   (no action)   ensure the session's main nvim runs, open FILEs in it (the last one gets
+#                 LINE/COL) and switch tmux to its window
+#   --start       ensure it runs and print its socket path (does not switch windows)
+#   --socket      print the socket path only (no nvim/tmux side effects; may create the
+#                 fallback socket dir)
+#   --cmd EXCMD   ensure it runs and execute EXCMD in it, e.g. --cmd "DiffviewOpen -- src/a.c"
+#   --no-focus    don't switch tmux to the editor window
+#   -s SESSION    tmux session (default: the current tmux session, else $DEV_SESSION)
+#
+# The main nvim runs as the only command of the session's "editor" window (window 2 when
+# created by `dev`), started as `nvim --listen SOCKET`; quitting it closes that window and
+# the next dev-nvim call starts a new one. FILE paths are made absolute here, so relative
+# paths are relative to the caller's cwd, not nvim's. Files open in the last-used normal
+# window (never in a file tree, terminal, help or floating window).
+#
+# Socket: $XDG_RUNTIME_DIR/nvim-<session>.sock (session name with chars outside
+# [A-Za-z0-9_-] replaced by _). This script is the only place that knows the convention;
+# other tools must call `dev-nvim --socket` / `--start` instead of rebuilding the path.
+#   - The socket chosen at creation is stored in the session option @dev_nvim_socket and
+#     reused, so renaming the session (prefix $) keeps talking to the same nvim.
+#   - Unix socket paths are limited to ~107 bytes: names that would exceed 100 bytes are
+#     shortened to <first 32 chars>-<checksum>; a too-long directory is an error.
+#   - A leftover socket file (nvim crashed / was killed) is removed only when connecting
+#     to it is refused. A socket that accepts but does not answer (nvim busy, e.g. at a
+#     prompt) is never deleted: dev-nvim reports it and exits 1.
+#
+# tmux hooks set on the session (for popups / other tools): option @dev_nvim_pane (pane id
+# of main nvim), @dev_nvim_socket, and pane option @dev_role=editor on that pane.
+#
+# WSL2 / portability: if XDG_RUNTIME_DIR is unset, missing or not writable (WSL2 without
+# systemd, containers), sockets go in ${TMPDIR:-/tmp}/nvim-dev-<uid>/ (mode 700, must be
+# owned by you). Keep sockets on the Linux filesystem, never under /mnt/c. Needs bash,
+# tmux >= 3.2, nvim, coreutils (timeout, cksum; realpath -m if available).
+#
+# Exit: 0 ok, 1 cannot start/reach nvim or no session, 2 usage error.
+
+set -u
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
+die() { echo "dev-nvim: $1" >&2; exit "${2:-1}"; }
+
+session="" action=open focus=1 excmd=""
+files=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -s) [ $# -ge 2 ] || { usage >&2; exit 2; }; session=$2; shift 2 ;;
+        --start) action=start; focus=0; shift ;;
+        --socket) action=socket; focus=0; shift ;;
+        --cmd) [ $# -ge 2 ] || { usage >&2; exit 2; }; action=cmd; excmd=$2; shift 2 ;;
+        --no-focus) focus=0; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; files+=("$@"); break ;;
+        -*) echo "dev-nvim: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+        *) files+=("$1"); shift ;;
+    esac
+done
+if [ "$action" != open ] && [ ${#files[@]} -gt 0 ]; then
+    echo "dev-nvim: FILE arguments cannot be combined with --start/--socket/--cmd" >&2
+    exit 2
+fi
+
+# --- Session ------------------------------------------------------------------------
+if [ -z "$session" ] && [ -n "${TMUX:-}" ]; then
+    session=$(tmux display-message -p ${TMUX_PANE:+-t "$TMUX_PANE"} '#{session_name}' 2>/dev/null)
+fi
+[ -n "$session" ] || session=${DEV_SESSION:-}
+[ -n "$session" ] || die "not in a tmux session and \$DEV_SESSION is unset; pass -s SESSION"
+
+session_exists() { tmux has-session -t "=$session" 2>/dev/null; }
+sopt() { tmux show-options -qv -t "=$session:" "$1" 2>/dev/null; }
+
+# --- Socket path --------------------------------------------------------------------
+socket_dir() {
+    local d=${XDG_RUNTIME_DIR:-}
+    if [ -n "$d" ] && [ -d "$d" ] && [ -w "$d" ]; then
+        printf '%s\n' "${d%/}"
+        return 0
+    fi
+    d=${TMPDIR:-/tmp}
+    d="${d%/}/nvim-dev-$(id -u)"
+    mkdir -m 700 "$d" 2>/dev/null
+    [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] \
+        || die "socket dir $d is missing or not owned by you"
+    chmod 700 "$d" 2>/dev/null
+    printf '%s\n' "$d"
+}
+
+compute_socket() {
+    local LC_ALL=C dir name path
+    dir=$(socket_dir) || exit 1
+    name=${session//[^A-Za-z0-9_-]/_}
+    path="$dir/nvim-$name.sock"
+    if [ ${#path} -gt 100 ]; then
+        name="${name:0:32}-$(printf '%s' "$name" | cksum | cut -d' ' -f1)"
+        path="$dir/nvim-$name.sock"
+    fi
+    [ ${#path} -le 100 ] \
+        || die "socket dir too long ($dir): set XDG_RUNTIME_DIR or TMPDIR to a shorter path"
+    printf '%s\n' "$path"
+}
+
+sock=""
+if [ "$action" != socket ] || session_exists; then
+    sock=$(sopt @dev_nvim_socket)
+fi
+[ -n "$sock" ] || sock=$(compute_socket) || exit 1
+
+if [ "$action" = socket ]; then
+    printf '%s\n' "$sock"
+    exit 0
+fi
+
+# --- Talking to nvim ----------------------------------------------------------------
+# rexpr EXPR: evaluate EXPR in main nvim, print the result. Exit status 124 = no answer.
+rexpr() { timeout "${REXPR_TIMEOUT:-5}" nvim --clean --headless --server "$sock" --remote-expr "$1"; }
+
+# Probe: 0 = answers, 1 = nothing there / refused, 2 = accepts but doesn't answer (busy).
+probe() {
+    local out rc
+    [ -e "$sock" ] || return 1
+    out=$(REXPR_TIMEOUT=2 rexpr 1 2>&1)
+    rc=$?
+    [ $rc -eq 0 ] && [ "$out" = 1 ] && return 0
+    [ $rc -eq 124 ] && return 2
+    case "$out" in *"connection refused"*) return 1 ;; esac
+    return 2
+}
+
+pane_alive() { [ -n "$(tmux display-message -p -t "$1" '#{pane_id}' 2>/dev/null)" ]; }
+
+ensure() {
+    local state root pane i
+    probe; state=$?
+    [ $state -eq 0 ] && return 0
+    if [ $state -eq 2 ]; then
+        die "nvim at $sock is not answering (busy, e.g. a 'Press ENTER' prompt: answer it and retry); not starting another one"
+    fi
+    if [ -e "$sock" ] || [ -L "$sock" ]; then
+        [ -S "$sock" ] || die "$sock exists and is not a socket; remove it yourself"
+        rm -f "$sock" || die "cannot remove stale socket $sock"
+    fi
+    session_exists || die "no tmux session '$session'; run: dev"
+    root=$(sopt @dev_root)
+    [ -n "$root" ] && [ -d "$root" ] \
+        || root=$(tmux display-message -p -t "=$session:" '#{pane_current_path}' 2>/dev/null)
+    [ -n "$root" ] && [ -d "$root" ] || root=$PWD
+    # Several arguments: tmux execs nvim directly (no shell quoting involved).
+    pane=$(tmux new-window -d -P -F '#{pane_id}' -t "=$session:" -n editor -c "$root" \
+        nvim --listen "$sock") || die "tmux new-window failed"
+    tmux set-option -t "=$session:" @dev_nvim_pane "$pane" \; \
+        set-option -t "=$session:" @dev_nvim_socket "$sock" \; \
+        set-option -p -t "$pane" @dev_role editor 2>/dev/null
+    # First runs (lazy.nvim installing plugins) can be slow.
+    for ((i = 0; i < 150; i++)); do
+        probe && return 0
+        pane_alive "$pane" || die "nvim exited during startup; run 'nvim --listen $sock' to see why"
+        sleep 0.1
+    done
+    echo "dev-nvim: nvim did not answer on $sock within 15s; its window shows:" >&2
+    tmux capture-pane -p -t "$pane" 2>/dev/null | grep -v '^\s*$' | tail -n 10 >&2
+    exit 1
+}
+
+# vq STR: STR as a vimscript single-quoted string literal.
+vq() { local s=${1//\'/\'\'}; printf "'%s'" "$s"; }
+
+# Lua run inside main nvim: go to a normal window, :drop the file, set the cursor.
+# Returns "" on success, else the error text. Kept on one line (it is sent as an expression).
+OPEN_LUA='local a = _A; local api = vim.api
+local function ok(w) return api.nvim_win_get_config(w).relative == "" and vim.bo[api.nvim_win_get_buf(w)].buftype == "" end
+if not ok(0) then local p = vim.fn.win_getid(vim.fn.winnr("#")); if p ~= 0 and ok(p) then api.nvim_set_current_win(p) else for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do if ok(w) then api.nvim_set_current_win(w); break end end end end
+local s, e = pcall(vim.cmd, "drop " .. vim.fn.fnameescape(a[1])); if not s then e = tostring(e); return e:match("Vim:(.*)") or e end
+if a[2] > 0 then vim.fn.cursor(a[2], a[3] > 0 and a[3] or 1); vim.cmd("normal! zz") end
+return ""'
+CMD_LUA='local s, e = pcall(vim.cmd, _A); if s then return "" end; e = tostring(e); return e:match("Vim:(.*)") or e'
+
+# run_lua CODE ARG: run CODE with _A = ARG (a vimscript expression); fail on any error text.
+run_lua() {
+    local code out rc
+    # luaeval() takes an expression: wrap the chunk in a function call.
+    code="(function() $(printf '%s' "$1" | tr '\n' ' ') end)()"
+    out=$(rexpr "luaeval($(vq "$code"), $2)" 2>&1)
+    rc=$?
+    if [ $rc -eq 124 ]; then echo "dev-nvim: nvim at $sock did not answer" >&2; return 1; fi
+    if [ $rc -ne 0 ] || [ -n "$out" ]; then printf 'dev-nvim: %s\n' "$out" >&2; return 1; fi
+}
+
+abspath() {
+    if realpath -m / >/dev/null 2>&1; then
+        realpath -m -- "$1"
+    else    # BusyBox: no -m
+        local d b
+        d=$(dirname -- "$1") b=$(basename -- "$1")
+        if d=$(cd -- "$d" 2>/dev/null && pwd -P); then printf '%s/%s\n' "${d%/}" "$b"
+        else case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s/%s\n' "$PWD" "$1" ;; esac
+        fi
+    fi
+}
+
+focus_editor() {
+    local pane cur client
+    pane=$(sopt @dev_nvim_pane)
+    pane_alive "${pane:-none}" || pane=$(tmux list-panes -s -t "=$session:" \
+        -F '#{@dev_role} #{pane_id}' 2>/dev/null | awk '$1 == "editor" { print $2; exit }')
+    [ -n "$pane" ] || pane=$(tmux list-windows -t "=$session:" -F '#{window_name} #{pane_id}' \
+        2>/dev/null | awk '$1 == "editor" { print $2; exit }')
+    [ -n "$pane" ] || return 0
+    tmux select-window -t "$pane" \; select-pane -t "$pane" 2>/dev/null
+    # Called from a pane of another session: move the client showing that pane (the most
+    # recently active one) over too. Never guess a client otherwise.
+    if [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ]; then
+        cur=$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null)
+        if [ -n "$cur" ] && [ "$cur" != "$session" ]; then
+            client=$(tmux list-clients -t "=$cur" -F '#{client_activity} #{client_name}' \
+                2>/dev/null | sort -rn | awk 'NR == 1 { print $2 }')
+            [ -z "$client" ] || tmux switch-client -c "$client" -t "$pane" 2>/dev/null
+        fi
+    fi
+    return 0
+}
+
+ensure
+
+rc=0
+case "$action" in
+    start)
+        printf '%s\n' "$sock"
+        ;;
+    cmd)
+        run_lua "$CMD_LUA" "$(vq "$excmd")" || rc=1
+        ;;
+    open)
+        n=${#files[@]}
+        for ((i = 0; i < n; i++)); do
+            f=${files[i]} line=0 col=0
+            if [ ! -e "$f" ]; then
+                if [[ $f =~ ^(.+):([0-9]+):([0-9]+)$ ]]; then
+                    f=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]} col=${BASH_REMATCH[3]}
+                elif [[ $f =~ ^(.+):([0-9]+)$ ]]; then
+                    f=${BASH_REMATCH[1]} line=${BASH_REMATCH[2]}
+                fi
+            fi
+            [ $((i + 1)) -eq "$n" ] || { line=0 col=0; }
+            run_lua "$OPEN_LUA" "[$(vq "$(abspath "$f")"), $((10#$line)), $((10#$col))]" || rc=1
+        done
+        ;;
+esac
+[ "$focus" -eq 1 ] && focus_editor
+exit $rc
