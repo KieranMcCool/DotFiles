@@ -1,7 +1,7 @@
 -- Global keymaps. LSP maps are buffer-local (see myconfig.lsp).
 -- Reserved for later tickets, do not map here: <leader>D / <leader>G / <leader>S
 -- (popup mirrors), F5 / F9 / F10 / F11 (debugger), F12 (tmux nested toggle),
--- <C-h>/<C-j>/<C-k>/<C-l> (vim-tmux-navigator) and <C-\> (remote-send prefix).
+-- <C-h>/<C-j>/<C-k>/<C-l> (vim-tmux-navigator, plugins/navigator.lua) and <C-\> (remote-send prefix).
 local map = vim.keymap.set
 
 local function opts(desc)
