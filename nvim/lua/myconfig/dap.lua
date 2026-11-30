@@ -47,6 +47,8 @@
 --     Debug adapters must be Linux builds installed inside WSL; keep projects on the Linux
 --     filesystem (/mnt/c is slow and breaks some adapters' sockets).
 --
+--   * Chrome debugging is the exception: js-debug stays Linux but launches WINDOWS Chrome (#19, mirrored
+--     networking recommended; see the WSL2 section of myconfig/dap_js.lua).
 -- EXTENSION CONTRACT (language tickets)
 --   Plain adapters: add a spec file that extends nvim-dap's opts (lazy.nvim merges opts of every
 --   spec for the same plugin):

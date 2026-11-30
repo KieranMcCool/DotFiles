@@ -27,8 +27,9 @@
 -- CONFIGS (F5 picker in ts/js/tsx/jsx/html buffers, next to the launch.json ones)
 --   Chrome: launch (dedicated profile)  prompts for the URL [last answer, $DAP_CHROME_URL or
 --                                       http://localhost:4200]; webRoot = ${workspaceFolder} (cwd)
---   Chrome: attach (:9222)              attach to a Chrome started with --remote-debugging-port;
+--   Chrome: attach (remote debugging port)  attach to a Chrome started with --remote-debugging-port;
 --                                       $DAP_CHROME_ADDRESS [127.0.0.1] / $DAP_CHROME_PORT [9222]
+--                                       (WSL2 NAT: the Windows host / proxy port, see WSL2 below)
 --   Node: launch current file           pwa-node, program = ${file}
 --   ${workspaceFolder} is nvim's cwd: start nvim at the project root (or the Angular app dir).
 --
@@ -49,7 +50,46 @@
 --   the breakpoint binds. Later runs (navigation, events) hit. To catch the first one, press
 --   Ctrl-Shift-F5 (restart) once the page is up: js-debug reloads the page in the same Chrome.
 --
--- WSL2: see #19 (Windows Chrome across the WSL boundary); hooks: DAP_CHROME_ADDRESS/PORT, M.attach_config().
+-- WSL2 (#19, myconfig/dap_js_wsl.lua): pwa-chrome launches WINDOWS Chrome (or Edge) from WSL; js-debug,
+--   node and the sources stay in Linux, so webRoot stays a Linux path and launch.json is unchanged.
+--   Browser: $CHROME_PATH (*.exe), C:\Program Files[ (x86)]\Google\Chrome, %LOCALAPPDATA%\Google\Chrome,
+--   then Edge. None found -> Linux Chrome under WSLg (as on native Linux). A Linux "runtimeExecutable"
+--   or a channel name other than "stable" also keeps Linux Chrome.
+--   Profile: %LOCALAPPDATA%\nvim-dap\chrome-profile\<config name> (on the Windows disk on purpose: a
+--   \\wsl$ profile is slow and its locking unreliable); an explicit "userDataDir" may be C:\... or a
+--   Linux path (converted, warns if it is on the Linux filesystem).
+--   MIRRORED networking is the recommended, fully supported mode: Windows' 127.0.0.1 is WSL's, so
+--   js-debug launches Chrome on a free port from 9222 and everything works as on Linux (concurrent
+--   launches, Browser.close on Shift-F5, restart). Enable it once (Windows 11 22H2+):
+--     %UserProfile%\.wslconfig:  [wsl2]
+--                                networkingMode=mirrored        then: wsl --shutdown
+--   NAT networking (the default): Windows' localhost is not reachable, and js-debug can only launch
+--   against localhost, so nvim starts chrome.exe itself (--remote-debugging-port=9222), waits for it
+--   through a Windows portproxy on <host>:9223 and runs the session as an ATTACH; Shift-F5 closes
+--   that Chrome (CDP Browser.close). One NAT Chrome at a time; if one already answers, F5 attaches
+--   to it instead (and leaves it open). <host> = Windows' vEthernet (WSL) address = WSL's default
+--   gateway (`ip route show default`). One-time setup in an ELEVATED PowerShell (nvim and
+--   dotfiles-doctor print it with the real values):
+--     netsh interface portproxy add v4tov4 listenaddress=<host> listenport=9223 connectaddress=127.0.0.1 connectport=9222
+--     New-NetFirewallRule -DisplayName 'WSL Chrome DevTools' -Direction Inbound -Protocol TCP
+--       -LocalAddress <host> -LocalPort 9223 -RemoteAddress <WSL subnet, e.g. 172.28.16.0/20> -Action Allow
+--   NEVER use listenaddress=0.0.0.0 (or a rule without -RemoteAddress): the DevTools port gives full
+--   control of the browser (its cookies, any page, file:// reads) to whoever can reach it.
+--   In NAT mode <host> and the subnet can change after a Windows reboot; then (elevated):
+--     netsh interface portproxy delete v4tov4 listenaddress=<old host> listenport=9223
+--     netsh interface portproxy add v4tov4 listenaddress=<new host> listenport=9223 connectaddress=127.0.0.1 connectport=9222
+--     Set-NetFirewallRule -DisplayName 'WSL Chrome DevTools' -LocalAddress <new host> -RemoteAddress <new subnet>
+--   (dotfiles-doctor shows the current values and flags a stale portproxy.)
+--   Attach to a Chrome you start yourself on Windows (PowerShell; Chrome >= 136 needs a separate profile):
+--     & "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 `
+--       --user-data-dir="$env:LOCALAPPDATA\nvim-dap\chrome-attach"
+--   then "Chrome: attach" (mirrored: 127.0.0.1:9222; NAT: <host>:9223 via the portproxy).
+--   A dev server inside WSL must listen on 127.0.0.1 or 0.0.0.0 (not only [::1]) for Windows Chrome
+--   to reach it at http://localhost:<port>.
+--   Env (all optional): DAP_CHROME_WSL=auto|windows|linux (windows: error instead of falling back to
+--   Linux Chrome), DAP_CHROME_WSL_MODE=mirrored|nat (else `wslinfo --networking-mode`, .wslconfig,
+--   nat), DAP_CHROME_WSL_HOST (Windows host IP), DAP_CHROME_WSL_PORT [9222], DAP_CHROME_WSL_PROXY_PORT
+--   [9223], DAP_CHROME_WSL_TIMEOUT [15000 ms, NAT start], DAP_CHROME_WIN_PROFILE_ROOT (profile parent).
 local M = {}
 
 local uv = vim.uv
@@ -118,26 +158,33 @@ end
 local claimed = {}
 
 local function release_on_close()
-  require("dap").listeners.after.launch["myconfig.dap_js"] = function(session)
-    local dir = session.config.userDataDir
+  local function hook(session)
+    -- __profileDir: WSL launches pass the profile in runtimeArgs (myconfig/dap_js_wsl.lua).
+    local dir = session.config.__profileDir or session.config.userDataDir
     if type(dir) == "string" and claimed[dir] then
       session.on_close["myconfig.dap_js"] = function()
         claimed[dir] = nil
       end
     end
   end
+  local listeners = require("dap").listeners.after
+  listeners.launch["myconfig.dap_js"] = hook
+  listeners.attach["myconfig.dap_js"] = hook -- WSL2 NAT "launch as attach"
 end
 
 ---@param name? string config name
-function M.profile_dir(name)
+---@param root? string profile parent dir (default M.profile_root())
+---@param in_use? fun(dir: string): boolean lock check (default: Linux Chrome's SingletonLock)
+function M.profile_dir(name, root, in_use)
   local slug = tostring(name or ""):lower():gsub("[^%w]+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
   if slug == "" then
     slug = "default"
   end
-  local base = M.profile_root() .. "/" .. slug
+  in_use = in_use or profile_in_use
+  local base = (root or M.profile_root()) .. "/" .. slug
   local dir, n = base, 1
   local now = uv.now()
-  while (claimed[dir] and now - claimed[dir] < 15000) or profile_in_use(dir) do
+  while (claimed[dir] and now - claimed[dir] < 15000) or in_use(dir) do
     n = n + 1
     dir = base .. "-" .. n
   end
@@ -160,6 +207,10 @@ function M.enrich(kind)
     -- default (outFiles, resolveSourceMapLocations, webRoot -> "/", node cwd -> $HOME).
     if c.__workspaceFolder == nil then
       c.__workspaceFolder = vim.fn.getcwd()
+    end
+    -- WSL2: Windows Chrome (#19); it calls on_config itself (possibly later, after starting Chrome).
+    if kind == "pwa-chrome" and require("myconfig.dap_js_wsl").transform(c, on_config) then
+      return
     end
     if kind == "pwa-chrome" and c.request == "launch" then
       if c.userDataDir == nil or c.userDataDir == true then
@@ -240,18 +291,27 @@ function M.launch_config()
   }
 end
 
--- #19 (WSL2 -> Windows Chrome) reuses this with DAP_CHROME_ADDRESS/DAP_CHROME_PORT.
+-- $DAP_CHROME_ADDRESS/$DAP_CHROME_PORT win; WSL2 + NAT defaults to the Windows host and proxy port.
+-- Resolved when the session starts (the WSL module is only loaded then).
 function M.attach_config()
   return {
-    name = "Chrome: attach (:" .. (tonumber(vim.env.DAP_CHROME_PORT) or 9222) .. ")",
+    name = "Chrome: attach (remote debugging port)",
     type = "pwa-chrome",
     request = "attach",
     address = function()
       local a = vim.env.DAP_CHROME_ADDRESS
-      return (a and a ~= "") and a or "127.0.0.1"
+      if a and a ~= "" then
+        return a
+      end
+      return (require("myconfig.dap_js_wsl").attach_defaults()) or "127.0.0.1"
     end,
     port = function()
-      return tonumber(vim.env.DAP_CHROME_PORT) or 9222
+      local p = tonumber(vim.env.DAP_CHROME_PORT)
+      if p then
+        return p
+      end
+      local _, q = require("myconfig.dap_js_wsl").attach_defaults()
+      return q or 9222
     end,
     webRoot = "${workspaceFolder}",
     skipFiles = SKIP,

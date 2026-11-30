@@ -15,6 +15,10 @@
 # and the read-only bin/dev-container-engine helper. Chrome (#15) is only asked for `--version` (opens no
 # window). SQL auth (#20) also reads krb5.conf (+ its
 # include/includedir files) and runs `klist -s`, `klist -V` and the ODBC `sqlcmd -?`.
+# On WSL (#19, Windows Chrome) it also runs `wslpath`, `wslinfo --networking-mode`, the Windows
+# `cmd.exe /d /c echo %LOCALAPPDATA%;%USERPROFILE%` and `netsh.exe interface portproxy show v4tov4` (Windows
+# processes, both read-only), reads /proc/net/route and .wslconfig, and opens (then closes) one TCP connection
+# to the portproxy port via bash's /dev/tcp. Windows chrome.exe is never started (version = its dir name).
 #
 # To add a check: append a line to TOOLS, optionally define detect_<id> (with "-" mapped to "_"),
 # and add HINT[<id>.<family>] / HINT[<id>.any] / WSL_NOTE[<id>] entries.
@@ -227,13 +231,15 @@ WSL_NOTE[node]="install node inside WSL; a Windows node/npm on PATH (via /mnt/c)
 HINT[js-debug.any]=":MasonInstall js-debug-adapter in nvim (needs node), or extract js-debug-dap-v<ver>.tar.gz from
 github.com/microsoft/vscode-js-debug/releases and set VSCODE_JS_DEBUG_PATH to js-debug/src/dapDebugServer.js
 (or the js-debug dir)"
-WSL_NOTE[js-debug]="Chrome debugging on WSL2 is tracked separately (#19)"
+WSL_NOTE[js-debug]="install js-debug and node inside WSL (Linux builds); only the browser is Windows (#19)"
 
 HINT[chrome.fedora]="sudo dnf install chromium   (or google-chrome-stable from Google's repo)"
 HINT[chrome.ubuntu]="google-chrome-stable .deb from https://www.google.com/chrome (apt's chromium is a snap shim)"
 HINT[chrome.arch]="sudo pacman -S chromium"
 HINT[chrome.alpine]="sudo apk add chromium"
-WSL_NOTE[chrome]="Windows Chrome from WSL2 is tracked separately (#19)"
+WSL_NOTE[chrome]="install Chrome or Edge on WINDOWS (found under C:\\Program Files or %LOCALAPPDATA%; CHROME_PATH=<...>.exe
+overrides); mirrored networking recommended, see 'WSL2 Chrome' below and myconfig/dap_js.lua (#19).
+DAP_CHROME_WSL=linux uses a Linux Chrome under WSLg instead"
 
 HINT[claude.any]="curl -fsSL https://claude.ai/install.sh | bash"
 HINT[claude.alpine]="sudo apk add libgcc libstdc++ ripgrep, then curl -fsSL https://claude.ai/install.sh | bash
@@ -524,9 +530,57 @@ detect_js_debug() {
     return 0
 }
 
+# WSL (#19): Windows facts, cached. WIN_C = Linux view of C:\ (automount root may differ), WIN_LOCALAPPDATA /
+# WIN_USERPROFILE as Linux paths (empty if interop cmd.exe failed; WIN_CMD_OK=1 when it ran).
+WIN_FACTS=0 WIN_C="" WIN_LOCALAPPDATA="" WIN_USERPROFILE="" WIN_CMD_OK=0
+win_facts() {
+    [ "$WIN_FACTS" = 1 ] && return
+    WIN_FACTS=1
+    local out la up
+    WIN_C=$(probe wslpath -u 'C:\' 2>/dev/null) || WIN_C=""
+    WIN_C=${WIN_C%/}
+    [ -n "$WIN_C" ] || WIN_C=/mnt/c
+    [ -x "$WIN_C/Windows/System32/cmd.exe" ] || return
+    out=$(cd "$WIN_C" && probe "$WIN_C/Windows/System32/cmd.exe" /d /c echo '%LOCALAPPDATA%;%USERPROFILE%' 2>/dev/null | tr -d '\r' | tail -n 1)
+    la=${out%%;*} up=${out#*;}
+    [[ "$la" =~ ^[A-Za-z]:\\ ]] && WIN_CMD_OK=1 && WIN_LOCALAPPDATA=$(probe wslpath -u "$la" 2>/dev/null)
+    [[ "$up" =~ ^[A-Za-z]:\\ ]] && WIN_USERPROFILE=$(probe wslpath -u "$up" 2>/dev/null)
+}
+
+# Windows Chrome/Edge as myconfig/dap_js_wsl.lua finds it (keep in sync): CHROME_PATH=*.exe, Chrome machine /
+# x86 / per-user, then Edge. Version from the Application/<x.y.z.w>/ dir (chrome.exe --version prints nothing).
+CHROME_WIN=0
+detect_chrome_windows() {
+    local p c
+    win_facts
+    local -a cands=()
+    if [[ "${CHROME_PATH:-}" == *.exe ]]; then
+        if [[ "$CHROME_PATH" =~ ^[A-Za-z]:\\ ]]; then cands+=("$(probe wslpath -u "$CHROME_PATH" 2>/dev/null)"); else cands+=("$CHROME_PATH"); fi
+    fi
+    cands+=("$WIN_C/Program Files/Google/Chrome/Application/chrome.exe"
+        "$WIN_C/Program Files (x86)/Google/Chrome/Application/chrome.exe")
+    [ -n "$WIN_LOCALAPPDATA" ] && cands+=("$WIN_LOCALAPPDATA/Google/Chrome/Application/chrome.exe")
+    cands+=("$WIN_C/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+        "$WIN_C/Program Files/Microsoft/Edge/Application/msedge.exe")
+    for p in "${cands[@]}"; do
+        [ -n "$p" ] && [ -f "$p" ] || continue
+        FOUND_PATH=$p
+        FOUND_VER=$(for c in "${p%/*}"/*/; do c=${c%/}; c=${c##*/}; [[ "$c" =~ ^[0-9]+(\.[0-9]+)+$ ]] && echo "$c"; done | sort -V | tail -n 1)
+        FOUND_NOTE="Windows ${p##*/}"
+        [[ "${CHROME_PATH:-}" == *.exe ]] && [ "$p" = "${cands[0]}" ] && FOUND_NOTE="$FOUND_NOTE, CHROME_PATH"
+        CHROME_WIN=1 FOUND_WINDOWS_OK=1
+        return 0
+    done
+    return 1
+}
+
 # Same order as js-debug's Linux browser discovery: $CHROME_PATH, then the Chrome channels and Chromium on PATH.
+# On WSL a Windows Chrome/Edge wins (#19) unless DAP_CHROME_WSL=linux.
 detect_chrome() {
     local c
+    if [ "$IS_WSL" = 1 ] && [ "${DAP_CHROME_WSL:-auto}" != linux ] && detect_chrome_windows; then
+        return 0
+    fi
     if [ -n "${CHROME_PATH:-}" ] && [ -x "$CHROME_PATH" ]; then
         FOUND_PATH=$CHROME_PATH
         FOUND_NOTE="CHROME_PATH"
@@ -538,6 +592,7 @@ detect_chrome() {
         [ -n "$FOUND_PATH" ] || return 1
     fi
     FOUND_VER=$(PROBE_TIMEOUT=5 probe "$FOUND_PATH" --version 2>/dev/null | first_version)
+    [ "$IS_WSL" = 1 ] && FOUND_NOTE="${FOUND_NOTE:+$FOUND_NOTE, }WSLg Linux Chrome"
     return 0
 }
 
@@ -597,6 +652,7 @@ check_tool() { # registry line
     local id level group min purpose fn tag colour detail ver
     IFS='|' read -r id level group min purpose <<<"$1"
     FOUND_PATH="" FOUND_VER="" FOUND_NOTE="" FOUND_PROBLEM=""
+    FOUND_WINDOWS_OK=0 # set by detectors whose tool is meant to be a Windows binary (#19 chrome)
     fn="detect_${id//-/_}"
 
     [ "$level" = required ] && REQ_TOTAL=$((REQ_TOTAL + 1))
@@ -613,7 +669,7 @@ check_tool() { # registry line
         problem="not found"
     elif [ -n "$FOUND_PROBLEM" ]; then
         problem=$FOUND_PROBLEM
-    elif [ "$IS_WSL" = 1 ] && [[ "$FOUND_PATH" == /mnt/* ]]; then
+    elif [ "$IS_WSL" = 1 ] && [[ "$FOUND_PATH" == /mnt/* ]] && [ "$FOUND_WINDOWS_OK" != 1 ]; then
         problem="resolves to a Windows binary ($FOUND_PATH); install it inside the distro"
     elif [ "$min" != "-" ]; then
         if [ -z "$FOUND_VER" ]; then
@@ -669,6 +725,7 @@ group_rules() { # group
             fi
             ;;
         Containers*) container_section ;;
+        "JS / tooling"*) [ "$IS_WSL" = 1 ] && [ "$CHROME_WIN" = 1 ] && js_wsl_section ;;
     esac
 }
 
@@ -723,6 +780,104 @@ sql_auth_section() {
         note "$C_YEL" "WARN: klist found but no ODBC sqlcmd: Windows/Kerberos auth (-E) needs mssql-tools18 (go-sqlcmd falls back to NTLM)"
         WARNINGS=$((WARNINGS + 1))
     fi
+}
+
+# /proc/net/route (little-endian hex) -> ROUTE_GW (default gateway = Windows' vEthernet (WSL) address in NAT
+# mode) and ROUTE_SUBNET (a.b.c.d/len of the gateway's interface). Same logic as dap_js_wsl.lua M.route().
+ROUTE_GW="" ROUTE_SUBNET=""
+read_route() {
+    local iface dest gw _f mask def_if="" n bits
+    hex_ip() { printf '%d.%d.%d.%d' "0x${1:6:2}" "0x${1:4:2}" "0x${1:2:2}" "0x${1:0:2}"; }
+    [ -r "/proc/net/route" ] || return
+    while read -r iface dest gw _f _f _f _f mask _; do
+        [[ "$dest" =~ ^[0-9A-Fa-f]{8}$ ]] || continue
+        if [ "$dest" = 00000000 ] && [ "$gw" != 00000000 ] && [ -z "$def_if" ]; then
+            ROUTE_GW=$(hex_ip "$gw") def_if=$iface
+        fi
+    done <"/proc/net/route"
+    while read -r iface dest gw _f _f _f _f mask _; do
+        [[ "$dest" =~ ^[0-9A-Fa-f]{8}$ ]] || continue
+        if [ "$iface" = "$def_if" ] && [ "$gw" = 00000000 ] && [ "$dest" != 00000000 ]; then
+            n=$((16#$mask)) bits=0
+            while [ $n -gt 0 ]; do bits=$((bits + (n & 1))); n=$((n >> 1)); done
+            ROUTE_SUBNET="$(hex_ip "$dest")/$bits"
+            break
+        fi
+    done <"/proc/net/route"
+}
+
+# WSL2 + Windows Chrome (#19): networking mode, interop, and for NAT the portproxy that nvim needs.
+# Read-only: the Windows setup is only printed (bound to the vEthernet (WSL) address, never 0.0.0.0).
+js_wsl_section() {
+    local mode="" src p q host sub line la lp ca cp found=0
+    p=${DAP_CHROME_WSL_PORT:-9222} q=${DAP_CHROME_WSL_PROXY_PORT:-9223}
+    win_facts
+    if [ "${DAP_CHROME_WSL_MODE:-}" = mirrored ] || [ "${DAP_CHROME_WSL_MODE:-}" = nat ]; then
+        mode=$DAP_CHROME_WSL_MODE src="DAP_CHROME_WSL_MODE"
+    elif command -v wslinfo >/dev/null 2>&1 && mode=$(probe wslinfo --networking-mode 2>/dev/null) && [ -n "$mode" ]; then
+        src="wslinfo"
+        [[ "$mode" == *mirrored* ]] && mode=mirrored || mode=nat
+    elif [ -n "$WIN_USERPROFILE" ] && [ -r "$WIN_USERPROFILE/.wslconfig" ]; then
+        src=".wslconfig"
+        mode=$(tr -d '\r' <"$WIN_USERPROFILE/.wslconfig" | awk '
+            { sub(/[#;].*/, "") }
+            /^[ \t]*\[/ { s = tolower($0); gsub(/[][ \t]/, "", s); next }
+            s == "wsl2" && tolower($0) ~ /^[ \t]*networkingmode[ \t]*=[ \t]*"?mirrored/ { m = 1 }
+            END { print (m ? "mirrored" : "nat") }')
+    else
+        mode=nat src="unknown, assuming the default"
+    fi
+    printf '  %sWSL2 Chrome (#19)%s\n' "$C_BOLD" "$C_OFF"
+    if compgen -G '/proc/sys/fs/binfmt_misc/WSLInterop*' >/dev/null 2>&1 || [ "$WIN_CMD_OK" = 1 ]; then
+        note "$C_DIM" "interop: ok (Windows .exe files can be started from WSL)"
+    else
+        note "$C_YEL" "WARN: Windows interop looks disabled: nvim cannot start chrome.exe. Enable [interop] enabled=true"
+        note "$C_YEL" "      in /etc/wsl.conf, then 'wsl --shutdown'"
+        WARNINGS=$((WARNINGS + 1))
+    fi
+    if [ "$mode" = mirrored ]; then
+        note "$C_GRN" "networking: mirrored ($src): js-debug reaches Windows Chrome on 127.0.0.1 (recommended setup)"
+        return
+    fi
+    read_route
+    host=${DAP_CHROME_WSL_HOST:-$ROUTE_GW} sub=${ROUTE_SUBNET:-<WSL subnet>}
+    note "" "networking: NAT ($src): nvim starts chrome.exe on Windows 127.0.0.1:$p and attaches via a portproxy"
+    note "" "            on ${host:-<Windows host IP>}:$q (Windows' vEthernet (WSL) address, WSL subnet $sub)"
+    note "$C_DIM" "Recommended instead: mirrored networking, no port forwarding. In %UserProfile%\\.wslconfig:"
+    note "$C_DIM" "  [wsl2]"
+    note "$C_DIM" "  networkingMode=mirrored          then 'wsl --shutdown' (Windows 11 22H2+)"
+    if [ -x "$WIN_C/Windows/System32/netsh.exe" ]; then
+        while read -r la lp ca cp; do
+            [ "$lp" = "$q" ] || continue
+            found=1
+            if [ "$la" = 0.0.0.0 ] || [ "$la" = '*' ]; then
+                note "$C_YEL" "WARN: portproxy listens on $la:$q: Chrome's DevTools port (= full control of the browser) is"
+                note "$C_YEL" "      exposed to the LAN. Delete it and bind it to $host only (commands below)"
+                WARNINGS=$((WARNINGS + 1))
+            elif [ -n "$host" ] && [ "$la" != "$host" ]; then
+                note "$C_YEL" "WARN: stale portproxy $la:$q (the Windows host is now $host, it changes after reboots). Elevated:"
+                note "$C_YEL" "      netsh interface portproxy delete v4tov4 listenaddress=$la listenport=$q"
+                note "$C_YEL" "      then the add + Set-NetFirewallRule lines below"
+                WARNINGS=$((WARNINGS + 1))
+            else
+                note "$C_GRN" "portproxy: $la:$q -> $ca:$cp"
+                [ "$cp" = "$p" ] || note "$C_YEL" "  (connects to port $cp, but nvim starts Chrome on $p: set DAP_CHROME_WSL_PORT=$cp)"
+            fi
+        done < <(cd "$WIN_C" && probe "$WIN_C/Windows/System32/netsh.exe" interface portproxy show v4tov4 2>/dev/null \
+            | tr -d '\r' | grep -E '^[0-9.*]+[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+[0-9]+')
+        [ $found = 1 ] || note "$C_DIM" "portproxy: none for port $q yet"
+    fi
+    if [ -n "$host" ]; then
+        if probe bash -c ":</dev/tcp/$host/$q" 2>/dev/null; then
+            note "$C_GRN" "probe $host:$q: something listens there (the portproxy; Chrome itself may not run yet)"
+        else
+            note "$C_DIM" "probe $host:$q: no answer (no portproxy yet, a stale one, or the Windows firewall blocks it)"
+        fi
+    fi
+    note "$C_DIM" "NAT setup, once, in an ELEVATED PowerShell (re-run this doctor after a Windows reboot: the address"
+    note "$C_DIM" "and subnet can change; then delete the old portproxy and Set-NetFirewallRule -LocalAddress/-RemoteAddress):"
+    note "$C_DIM" "  netsh interface portproxy add v4tov4 listenaddress=${host:-<host>} listenport=$q connectaddress=127.0.0.1 connectport=$p"
+    note "$C_DIM" "  New-NetFirewallRule -DisplayName 'WSL Chrome DevTools' -Direction Inbound -Protocol TCP -LocalAddress ${host:-<host>} -LocalPort $q -RemoteAddress $sub -Action Allow"
 }
 
 container_section() {
