@@ -165,8 +165,8 @@ HINT[psql.arch]="sudo pacman -S postgresql"
 HINT[psql.alpine]="sudo apk add postgresql-client"
 
 HINT[sqlcmd.any]="go-sqlcmd static binary from https://github.com/microsoft/go-sqlcmd/releases"
-HINT[sqlcmd.fedora]="add the packages.microsoft.com repo, then sudo dnf install sqlcmd (go-sqlcmd), or the
-binary from https://github.com/microsoft/go-sqlcmd/releases"
+HINT[sqlcmd.fedora]="curl -fsSL https://github.com/microsoft/go-sqlcmd/releases/latest/download/sqlcmd-linux-amd64.tar.bz2 | tar -xj -C ~/.local/bin sqlcmd
+(the packages.microsoft.com rhel repo has no go-sqlcmd package)"
 HINT[sqlcmd.ubuntu]="add the packages.microsoft.com repo, then sudo apt install sqlcmd (go-sqlcmd), or the
 binary from https://github.com/microsoft/go-sqlcmd/releases"
 
