@@ -10,6 +10,9 @@ tools** (`dotfiles-doctor` tells you what is missing and how to install it on yo
 
 **Keys: [docs/cheatsheet.md](docs/cheatsheet.md)** (also `<leader>?` in nvim, `prefix ?` in tmux).
 
+**Guide with screenshots: [docs/workflow.html](docs/workflow.html)** (one self-contained page:
+open it in a browser).
+
 The long-form documentation lives in the header comment of each script or module; this README
 summarises and ends every section with **Details:** pointing at them.
 
@@ -158,7 +161,7 @@ lazydocker in a popup, in the pane's directory (so it sees the compose project t
 engine `dev-container-engine` picks: docker if its daemon answers, else podman (see
 [Docker vs podman](#docker-vs-podman)). lazydocker reads the repo's `lazydocker/<engine>/config.yml`,
 not `~/.config/lazydocker` (use `DEV_LAZYDOCKER_CONFIG_DIR` for your own). `c` on a container or
-service opens the compose menu. Under podman lazydocker's Services panel stays empty or partial:
+service opens the compose menu. Under podman lazydocker's Services panel may stay empty or partial:
 use the compose menu.
 
 **Details:** headers of `bin/dev-lazydocker`, `bin/dev-container-engine`, `lazydocker/podman/config.yml`.
@@ -425,7 +428,7 @@ Where to set things: shell rc / `~/.bashrc_private` for shells; `set-environment
 | `sql/` | connections example, `bin/sqlcmd` shim |
 | `bash/`, `zsh/`, `cron/` | shell rc files, crontab |
 | `claude/` | Claude Code skills, agents, ticket scripts |
-| `docs/` | `cheatsheet.md`, `check-cheatsheet` |
+| `docs/` | `cheatsheet.md`, `check-cheatsheet`, `workflow.html` (illustrated guide) |
 | `Dockerfile.*` | distro images (alpine, fedora, manjaro, ubuntu) |
 
 ## Extending
