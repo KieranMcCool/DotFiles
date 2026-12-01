@@ -26,6 +26,7 @@
 --   <leader>nb  build project (quickfix)                <leader>nB  build solution (quickfix)
 --   <leader>no  toggle test runner                      <leader>nn  :Dotnet command palette
 --   <leader>nx  detach (Shift-F5 on an attached process kills it; this leaves it running)
+--   <leader>nc  attach to a process in a container (myconfig/dotnet_container.lua; any buffer)
 --   test files / runner: <leader>nt run, <leader>nT debug, <leader>nf run file (buffer),
 --   <leader>nA run all (runner), <leader>np peek stack trace, <leader>ne build errors,
 --   <leader>ng go to file (runner)
@@ -68,9 +69,10 @@
 --   * launchSettings "launchBrowser" is ignored; open the URL in the Windows browser (localhost
 --     is forwarded). F-key caveats (Windows Terminal F11): see myconfig/dap.lua.
 --
--- FOR #11 (container attach): M.dncdbg_path(), M.rid() and M.coreclr_adapter are reusable; the
--- release also ships linux-musl-x64/arm64 builds for alpine images. .NET 8/9 default images are
--- Debian 12 (glibc 2.36): the glibc dncdbg does not run there; .NET 10 images (Ubuntu 24.04) are OK.
+-- CONTAINERS (#11): <leader>nc / F5 ".NET: attach to container" attach to an app running in a
+-- docker or podman container (glibc and alpine images; dncdbg builds from dev-dncdbg-setup), and
+-- launch.json coreclr configs with a docker/podman "pipeTransport" work like in VSCode. Details:
+-- myconfig/dotnet_container.lua.
 local M = {}
 
 local uv = vim.uv
@@ -209,7 +211,11 @@ end
 -- nvim-dap: coreclr adapter (launch.json) and extra C# configurations
 ---------------------------------------------------------------------------------------------
 -- VSCode's "coreclr" type, run on dncdbg. Resolved when a session starts.
-function M.coreclr_adapter(cb, _config)
+function M.coreclr_adapter(cb, config)
+  if type(config) == "table" and config.pipeTransport then
+    -- launch.json pipeTransport / container attach: dncdbg runs inside the container (#11).
+    return require("myconfig.dotnet_container").pipe_adapter(cb, config)
+  end
   local p = M.dncdbg_path()
   if not p then
     notify("dncdbg not found: install EasyDotnet (dotnet tool install -g EasyDotnet, it bundles dncdbg)"
@@ -223,6 +229,7 @@ end
 -- bin/Debug|Release; not the dotnet CLI itself (run/build/test/watch) nor the tooling.
 -- (launch.json "${command:pickProcess}" still lists every process.)
 local TOOLING = { "easydotnet", "EasyDotnet", "roslyn", "CodeAnalysis", "MSBuild", "dncdbg", "VBCSCompiler", "vstest", "testhost" }
+M.TOOLING = TOOLING -- also used by the container process filter (myconfig/dotnet_container.lua)
 
 function M.attachable(proc)
   local name = proc.name or ""
@@ -269,6 +276,7 @@ M.dap_configurations = {
         return require("dap.utils").pick_process({ filter = M.attachable })
       end,
     },
+    require("myconfig.dotnet_container").configuration(),
   },
 }
 

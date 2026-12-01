@@ -72,6 +72,7 @@ TOOLS=(
     "easydotnet|optional|.NET (#10/#11)|-|EasyDotnet global tool (easy-dotnet.nvim server)"
     "roslyn-ls|optional|.NET (#10/#11)|-|roslyn-language-server (C# LSP for easy-dotnet)"
     "dncdbg|optional|.NET (#10/#11)|-|.NET debug adapter (easy-dotnet + launch.json coreclr)"
+    "dncdbg-ctr|optional|.NET (#11)|-|dncdbg builds for container attach (glibc/compat/musl)"
     "python3|optional|Python (#12)|-|python interpreter"
     "debugpy|optional|Python (#12)|-|python debug adapter"
     "node|optional|JS / tooling (#15)|-|Mason LSPs, vscode-js-debug"
@@ -213,6 +214,11 @@ HINT[dncdbg.any]="bundled with EasyDotnet (dotnet tool install -g EasyDotnet), o
 https://github.com/viewizard/dncdbg/releases (musl build on alpine) on PATH / DNCDBG_PATH=/path/to/dncdbg"
 WSL_NOTE[dncdbg]="the release/bundled dncdbg needs glibc >= 2.38 (Ubuntu 24.04+, Debian 13); on Ubuntu 22.04 /
 Debian 12 upgrade the distro or build dncdbg from source (clang) and set DNCDBG_PATH"
+
+HINT[dncdbg-ctr.any]="dev-dncdbg-setup   (release glibc + musl builds and a glibc 2.34 compat build made in a
+debian:12 container, into ~/.local/share/dncdbg; DNCDBG_CONTAINER_DIR overrides)"
+WSL_NOTE[dncdbg-ctr]="run dev-dncdbg-setup inside the distro (also with Docker Desktop); the builds must stay on
+the Linux filesystem"
 
 HINT[python3.fedora]="sudo dnf install python3"
 HINT[python3.ubuntu]="sudo apt install python3 python3-venv"
@@ -484,6 +490,34 @@ detect_dncdbg() {
         out=$(echo "$out" | grep -m 1 -oE "GLIBC[A-Z]*_[0-9.]+' not found" || echo "$out" | head -n 1)
         FOUND_PROBLEM="does not run here (${out:-no output}); release build needs glibc >= 2.38 (Ubuntu 24.04+), else build it and set DNCDBG_PATH"
     fi
+    return 0
+}
+
+# Container attach builds (#11, nvim/lua/myconfig/dotnet_container.lua): one dir per build under
+# $DNCDBG_CONTAINER_DIR or ${XDG_DATA_HOME:-~/.local/share}/dncdbg. Read-only: nothing is executed
+# (the musl build cannot run on a glibc host anyway).
+detect_dncdbg_ctr() {
+    local dir=${DNCDBG_CONTAINER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/dncdbg} arch=x64 b
+    local names=() missing=()
+    case "$(uname -m 2>/dev/null)" in aarch64|arm64) arch=arm64 ;; esac
+    for b in "linux-$arch" "linux-$arch-compat" "linux-musl-$arch"; do
+        if [ -x "$dir/$b/dncdbg" ]; then
+            names+=("$b")
+            [ -n "$FOUND_VER" ] || FOUND_VER=$(head -n 1 "$dir/$b/VERSION" 2>/dev/null)
+        else
+            missing+=("$b")
+        fi
+    done
+    [ ${#names[@]} -gt 0 ] || return 1
+    FOUND_PATH=$dir
+    FOUND_NOTE=${names[*]}
+    for b in "${missing[@]}"; do
+        case $b in
+            *-compat) FOUND_NOTE="$FOUND_NOTE; no compat build: .NET 8/9 (Debian 12) images need it" ;;
+            linux-musl-*) FOUND_NOTE="$FOUND_NOTE; no musl build: alpine images need it" ;;
+            *) FOUND_NOTE="$FOUND_NOTE; no release glibc build: .NET 10 images use it" ;;
+        esac
+    done
     return 0
 }
 

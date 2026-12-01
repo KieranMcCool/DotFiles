@@ -10,6 +10,9 @@ local dotnet = require("myconfig.dotnet")
 return {
   {
     "mfussenegger/nvim-dap",
+    -- <leader>nc (attach to a container, #11) lives here, not on easy-dotnet: it needs neither
+    -- EasyDotnet nor a host dncdbg and works from any buffer. lazy.nvim extends the core keys.
+    keys = { require("myconfig.dotnet_container").key },
     opts = {
       adapters = { coreclr = dotnet.coreclr_adapter },
       -- Only spec that provides `cs` (lazy.nvim would merge two lists by index).

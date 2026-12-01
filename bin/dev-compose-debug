@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# dev-compose-debug: run a compose project with the .NET debugger mounted, without editing it.
+#
+# Usage: dev-compose-debug [-f FILE]... [-s SERVICE]... [--print] [--] [COMPOSE-ARGS...]
+#   (no COMPOSE-ARGS)  up -d
+#   -f FILE            compose file(s) to use instead of the discovered ones (like compose's -f)
+#   -s SERVICE         mount the debugger into these services only (default: every service)
+#   --print            print the generated overlay and the exact command; run nothing
+#   -h, --help         this text
+# One-liners (in the project or any directory below it):
+#   dev-compose-debug                                   # = docker/podman compose up -d (+ overlay)
+#   dev-compose-debug -s webapi -- up -d --build
+#   DEV_CONTAINER_ENGINE=podman dev-compose-debug
+#   dev-compose-debug -- down                           # any compose command works
+# Then in nvim: <leader>nc (or F5 -> ".NET: attach to container"), see
+# nvim/lua/myconfig/dotnet_container.lua.
+#
+# What it does: writes a temporary overlay that adds a read-only bind mount of the dncdbg builds
+# (DNCDBG_CONTAINER_DIR, default ${XDG_DATA_HOME:-~/.local/share}/dncdbg, filled by
+# dev-dncdbg-setup) at /dbg to the services, then runs
+#   <compose> -f <project files>... -f <overlay> COMPOSE-ARGS
+# in the compose directory. Project name, .env, profiles and override files are unchanged, so it is
+# the same project as a plain `docker compose up`. A static overlay file cannot do this: compose
+# merges services by name, which only the project knows.
+# Project files: -f, else COMPOSE_FILE (environment, then the compose dir's .env), else the first
+# compose.yaml|compose.yml|docker-compose.yml|docker-compose.yaml found walking up from $PWD to the
+# git toplevel, plus the first compose.override.yml|.yaml / docker-compose.override.yml|.yaml there.
+# `up` recreates the services once (their config changed); a later plain `compose up` drops /dbg
+# again. -s limits which services are touched. Without the mount, nvim falls back to copying the
+# debugger into the container (`<engine> cp`), so this script is optional.
+#
+# Engine: dev-container-engine (DEV_CONTAINER_ENGINE=docker|podman forces it). Compose command:
+# `docker compose` / docker-compose, `podman compose` / podman-compose; DEV_COMPOSE_CMD overrides
+# (word-split). `podman compose` with the docker-compose provider needs the podman API socket: it is
+# started like in dev-lazydocker (systemctl --user start podman.socket, else a temporary
+# `podman system service` that stops when this command ends; containers keep running).
+#
+# SELinux: the mount uses the shared `z` label (the dncdbg dir gets container_file_t, several
+# containers can share it). Docker without SELinux support and Docker Desktop ignore it.
+# WSL2: works with docker/podman inside the distro and with Docker Desktop WSL integration (keep
+# the dncdbg dir on the Linux filesystem). A Windows-side Podman Desktop machine cannot see distro
+# paths: skip this script, nvim's copy fallback works there.
+#
+# Exit: compose's status; 1 engine, compose, compose file or dncdbg builds unavailable; 2 usage or
+#       invalid DEV_CONTAINER_ENGINE.
+
+set -u
+
+SELF=$(readlink -f "$0")
+SELF_DIR=${SELF%/*}
+REPO=${SELF_DIR%/*}
+DC_PREFIX=dev-compose-debug
+# shellcheck source=SCRIPTDIR/../lib/dev-container.sh
+. "$REPO/lib/dev-container.sh"
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$SELF"; }
+
+die_usage() {
+    printf 'dev-compose-debug: %s\n' "$1" >&2
+    usage >&2
+    exit 2
+}
+
+files=() only=() args=() print=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        -f) [ $# -ge 2 ] || die_usage "-f needs a file"; files+=("$2"); shift 2 ;;
+        -f*) files+=("${1#-f}"); shift ;;
+        -s) [ $# -ge 2 ] || die_usage "-s needs a service"; only+=("$2"); shift 2 ;;
+        -s*) only+=("${1#-s}"); shift ;;
+        --print) print=1; shift ;;
+        --) shift; args=("$@"); break ;;
+        -*) die_usage "unknown option $1 (compose options go after --)" ;;
+        *) args=("$@"); break ;;
+    esac
+done
+[ ${#args[@]} -gt 0 ] || args=(up -d)
+
+dbg_dir=${DNCDBG_CONTAINER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/dncdbg}
+builds=()
+for d in "$dbg_dir"/*/; do
+    [ -x "${d}dncdbg" ] && builds+=("$(basename "$d")")
+done
+[ ${#builds[@]} -gt 0 ] || dc_fail 1 "$DC_PREFIX" "no dncdbg builds in $dbg_dir." \
+    "Run: dev-dncdbg-setup   (or set DNCDBG_CONTAINER_DIR)"
+dbg_dir=$(cd "$dbg_dir" && pwd -P)
+case $dbg_dir in *:*) dc_fail 1 "$DC_PREFIX" "the dncdbg dir must not contain ':' ($dbg_dir)." ;; esac
+
+dc_load_engine
+dc_compose_cmd || dc_fail 1 "$DC_PREFIX" "no compose command for $DEV_CONTAINER_ENGINE." \
+    "docker: the compose plugin (docker compose) or docker-compose" \
+    "podman: podman compose with a provider (docker-compose plugin or podman-compose)" \
+    "or set DEV_COMPOSE_CMD"
+
+# .env value of NAME in DIR (unquoted), empty if absent.
+dotenv_get() {
+    [ -f "$1/.env" ] || return 0
+    sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$2=[[:space:]]*//p" "$1/.env" | tail -n 1 |
+        sed -E "s/^\"(.*)\"[[:space:]]*\$/\\1/; s/^'(.*)'[[:space:]]*\$/\\1/"
+}
+
+split_compose_file() {
+    local IFS=$2 f
+    for f in $1; do [ -n "$f" ] && files+=("$f"); done
+}
+
+workdir=$PWD
+if [ ${#files[@]} -eq 0 ]; then
+    if [ -n "${COMPOSE_FILE:-}" ]; then
+        split_compose_file "$COMPOSE_FILE" "${COMPOSE_PATH_SEPARATOR:-:}"
+    else
+        workdir=$(dc_find_compose_dir) || dc_fail 1 "$DC_PREFIX" \
+            "no compose file between $PWD and $(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")."
+        cf=$(dotenv_get "$workdir" COMPOSE_FILE)
+        if [ -n "$cf" ]; then
+            sep=$(dotenv_get "$workdir" COMPOSE_PATH_SEPARATOR)
+            split_compose_file "$cf" "${COMPOSE_PATH_SEPARATOR:-${sep:-:}}"
+        else
+            for f in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+                if [ -f "$workdir/$f" ]; then files+=("$f"); break; fi
+            done
+            for f in compose.override.yml compose.override.yaml docker-compose.override.yml docker-compose.override.yaml; do
+                if [ -f "$workdir/$f" ]; then files+=("$f"); break; fi
+            done
+        fi
+    fi
+fi
+cd "$workdir" || exit 1
+
+fargs=()
+for f in "${files[@]}"; do fargs+=(-f "$f"); done
+
+# Every service (all profiles when the compose command supports `--profile '*'`).
+services=$("${DC_COMPOSE[@]}" "${fargs[@]}" --profile '*' config --services 2>/dev/null) ||
+    services=$("${DC_COMPOSE[@]}" "${fargs[@]}" config --services 2>&1) ||
+    dc_fail 1 "$DC_PREFIX" "'${DC_COMPOSE[*]} ${fargs[*]} config --services' failed in $workdir:" "$services"
+if [ ${#only[@]} -gt 0 ]; then
+    for s in "${only[@]}"; do
+        grep -qxF -- "$s" <<<"$services" || dc_fail 2 "$DC_PREFIX" "no service '$s' in this project." \
+            "services: $(tr '\n' ' ' <<<"$services")"
+    done
+    services=$(printf '%s\n' "${only[@]}")
+fi
+
+overlay=$(mktemp "${TMPDIR:-/tmp}/dev-compose-debug.XXXXXX.yaml") || exit 1
+# shellcheck disable=SC2329 # invoked by the EXIT trap
+cleanup() {
+    rm -f "$overlay"
+    dc_cleanup
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+yq() { # YAML double-quoted scalar
+    local s=${1//\\/\\\\}
+    printf '"%s"' "${s//\"/\\\"}"
+}
+
+{
+    printf '# generated by dev-compose-debug: dncdbg builds (%s) at /dbg, read-only\n' "${builds[*]}"
+    printf 'services:\n'
+    while IFS= read -r s; do
+        [ -n "$s" ] || continue
+        printf '  %s:\n    volumes:\n' "$(yq "$s")"
+        # Short syntax: compose passes `z` on to the engine only in this form (the long form's
+        # bind.selinux is dropped on the podman API).
+        printf '      - %s\n' "$(yq "$dbg_dir:/dbg:ro,z")"
+    done <<<"$services"
+} >"$overlay"
+
+cmd=("${DC_COMPOSE[@]}" "${fargs[@]}" -f "$overlay" "${args[@]}")
+if [ "$print" = 1 ]; then
+    printf '# in %s (engine %s)\n' "$workdir" "$DEV_CONTAINER_ENGINE"
+    printf '%q ' "${cmd[@]}"
+    printf '\n# %s:\n' "$overlay"
+    cat "$overlay"
+    exit 0
+fi
+
+if [ "$DEV_CONTAINER_ENGINE" = podman ] && [ "$DC_COMPOSE_NEEDS_SOCKET" = 1 ]; then
+    dc_ensure_podman_socket || dc_fail 1 "$DC_PREFIX" \
+        "podman API socket ${DOCKER_HOST#unix://} is not available and could not be started." \
+        "Fix: systemctl --user enable --now podman.socket" \
+        "  or (no systemd): podman system service --time=0 $DOCKER_HOST &"
+fi
+
+printf 'dev-compose-debug: (in %s) %s\n' "$workdir" "${cmd[*]}" >&2
+# Child, not exec: the EXIT trap removes the overlay and stops a transient podman service.
+"${cmd[@]}"
+exit $?

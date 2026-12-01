@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# dev-dncdbg-setup: fetch/build the dncdbg debugger builds used for .NET container attach.
+#
+# Usage: dev-dncdbg-setup [--dir DIR] [--version V] [--no-compat] [--compat-only] [--force]
+#   --dir DIR      target (default $DNCDBG_CONTAINER_DIR, else ${XDG_DATA_HOME:-~/.local/share}/dncdbg)
+#   --version V    dncdbg release (default $DNCDBG_VERSION, else 1.3.0 = the one EasyDotnet bundles)
+#   --no-compat    only download the two release builds
+#   --compat-only  only (re)build the compat build
+#   --force        redo builds whose VERSION already matches
+#   -h, --help     this text
+# You run this yourself, once (and again to upgrade). It writes only to DIR, needs no sudo, and is
+# never run by nvim, dotfiles-doctor or install.sh.
+#
+# DIR gets one directory per build, each with dncdbg, libdbgshim.so and VERSION:
+#   linux-<arch>         release build (glibc >= 2.38): .NET 10 images (Ubuntu 24.04 based)
+#   linux-<arch>-compat  built from source in a debian:12 container (glibc >= 2.34): .NET 8/9 images
+#                        (Debian 12), Ubuntu 22.04 based images. Needs docker or podman
+#                        (dev-container-engine picks; DEV_CONTAINER_ENGINE forces) and ~3 minutes.
+#   linux-musl-<arch>    release build for alpine images
+# <arch> is x64 or arm64 (this machine). Release tarballs come from
+# https://github.com/viewizard/dncdbg/releases (no checksums are published upstream).
+# nvim (myconfig/dotnet_container.lua) picks the build that runs inside each container; the
+# compose overlay (dev-compose-debug) mounts DIR at /dbg.
+#
+# Exit: 0 ok; 1 download/build failed (partial builds are removed) or no engine for the compat
+#       build; 2 usage.
+
+set -u
+
+SELF=$(readlink -f "$0")
+SELF_DIR=${SELF%/*}
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$SELF"; }
+
+dir=${DNCDBG_CONTAINER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/dncdbg}
+version=${DNCDBG_VERSION:-1.3.0}
+do_release=1 do_compat=1 force=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --dir) [ $# -ge 2 ] || { usage >&2; exit 2; }; dir=$2; shift 2 ;;
+        --version) [ $# -ge 2 ] || { usage >&2; exit 2; }; version=${2#v}; shift 2 ;;
+        --no-compat) do_compat=0; shift ;;
+        --compat-only) do_release=0; shift ;;
+        --force) force=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "dev-dncdbg-setup: unknown argument $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+case "$(uname -m)" in
+    x86_64|amd64) arch=x64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo "dev-dncdbg-setup: unsupported architecture $(uname -m) (dncdbg ships x64 and arm64)" >&2; exit 1 ;;
+esac
+
+mkdir -p "$dir" || exit 1
+dir=$(cd "$dir" && pwd -P)
+
+stage=""
+cleanup() { [ -n "$stage" ] && rm -rf "$stage"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+up_to_date() { # BUILD
+    [ "$force" = 0 ] && [ -x "$dir/$1/dncdbg" ] && [ -f "$dir/$1/libdbgshim.so" ] &&
+        [ "$(cat "$dir/$1/VERSION" 2>/dev/null)" = "$version" ]
+}
+
+# install_stage BUILD: move the finished $stage into place.
+install_stage() {
+    printf '%s\n' "$version" >"$stage/VERSION"
+    chmod 755 "$stage" "$stage/dncdbg" "$stage/libdbgshim.so"
+    rm -rf "${dir:?}/$1"
+    mv "$stage" "$dir/$1" || return 1
+    stage=""
+}
+
+fetch_release() { # RID (linux-x64, linux-musl-x64, ...)
+    local rid=$1 url
+    if up_to_date "$rid"; then
+        echo "dev-dncdbg-setup: $rid $version already installed (--force to redo)"
+        return 0
+    fi
+    url=https://github.com/viewizard/dncdbg/releases/download/v$version/dncdbg-$version-$rid.tar.gz
+    echo "dev-dncdbg-setup: downloading $url"
+    stage=$(mktemp -d "$dir/.stage-$rid.XXXXXX") || return 1
+    if ! curl -fsSL --retry 2 -o "$stage/dl.tar.gz" "$url"; then
+        echo "dev-dncdbg-setup: download failed: $url" >&2
+        return 1
+    fi
+    # Layout ./dncdbg/{dncdbg,libdbgshim.so} plus macOS ._* files (and xattr header warnings).
+    tar -xzf "$stage/dl.tar.gz" -C "$stage" --strip-components=2 --exclude='._*' ./dncdbg 2>/dev/null
+    rm -f "$stage/dl.tar.gz"
+    if [ ! -f "$stage/dncdbg" ] || [ ! -f "$stage/libdbgshim.so" ]; then
+        echo "dev-dncdbg-setup: unexpected archive layout in $url" >&2
+        return 1
+    fi
+    install_stage "$rid"
+}
+
+build_compat() {
+    local build=linux-$arch-compat engine uidgid=""
+    if up_to_date "$build"; then
+        echo "dev-dncdbg-setup: $build $version already built (--force to redo)"
+        return 0
+    fi
+    if [ -x "$SELF_DIR/dev-container-engine" ]; then
+        engine=$("$SELF_DIR/dev-container-engine")
+    else
+        engine=$(dev-container-engine)
+    fi || {
+        echo "dev-dncdbg-setup: the compat build needs docker or podman (see dotfiles-doctor); skip it with --no-compat" >&2
+        return 1
+    }
+    # Rootless podman maps container root to you; docker's root is real root -> chown the output.
+    [ "$engine" = docker ] && uidgid="$(id -u):$(id -g)"
+    stage=$(mktemp -d "$dir/.stage-$build.XXXXXX") || return 1
+    echo "dev-dncdbg-setup: building $build (dncdbg $version, clang in debian:12 on $engine; ~3 min)..."
+    # shellcheck disable=SC2016 # expanded inside the container
+    if ! "$engine" run --rm -v "$stage":/out:z -e "V=$version" -e "UIDGID=$uidgid" debian:12 bash -c '
+        set -e
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y -qq --no-install-recommends cmake make clang llvm build-essential \
+            libcurl4-openssl-dev ca-certificates curl >/dev/null
+        mkdir -p /build/src && cd /build/src
+        curl -fsSL "https://github.com/viewizard/dncdbg/archive/refs/tags/v$V.tar.gz" | tar -xz --strip-components=1
+        mkdir -p /build/b && cd /build/b
+        CC=clang CXX=clang++ cmake /build/src -DCMAKE_INSTALL_PREFIX=/build/bin -DCMAKE_BUILD_TYPE=Release >/dev/null
+        cmake --build . --target install --parallel "$(nproc)" >/dev/null
+        install -m 755 /build/bin/dncdbg /build/bin/libdbgshim.so /out/
+        /out/dncdbg --version
+        if [ -n "$UIDGID" ]; then chown -R "$UIDGID" /out; fi
+    '; then
+        echo "dev-dncdbg-setup: compat build failed (output above)" >&2
+        return 1
+    fi
+    install_stage "$build"
+}
+
+rc=0
+if [ "$do_release" = 1 ]; then
+    fetch_release "linux-$arch" || rc=1
+    cleanup; stage=""
+    fetch_release "linux-musl-$arch" || rc=1
+    cleanup; stage=""
+fi
+if [ "$do_compat" = 1 ]; then
+    build_compat || rc=1
+    cleanup; stage=""
+fi
+
+echo "dev-dncdbg-setup: builds in $dir:"
+for b in "$dir"/*/; do
+    b=${b%/}
+    [ -x "$b/dncdbg" ] || continue
+    if out=$("$b/dncdbg" --version 2>&1 | head -n 1); then :; fi
+    case $out in
+        *[Vv]ersion*) note=$out ;;
+        *) note="($(cat "$b/VERSION" 2>/dev/null); does not run on this host: used inside matching containers)" ;;
+    esac
+    printf '  %-22s %s\n' "${b##*/}" "$note"
+done
+exit "$rc"

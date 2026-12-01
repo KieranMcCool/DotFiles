@@ -20,7 +20,8 @@
 --   <leader>dj / dk  stack frame down / up
 --   python buffers: <leader>dn / dN debug nearest test / test class, <leader>df current file
 --   (myconfig/dap_python.lua)
---   .NET: <leader>nd debug launch profile, <leader>na attach, <leader>nT debug test (myconfig/dotnet.lua)
+--   .NET: <leader>nd debug launch profile, <leader>na attach, <leader>nT debug test (myconfig/dotnet.lua),
+--   <leader>nc attach to a container (myconfig/dotnet_container.lua; Shift-F5 detaches there)
 -- F12 is deliberately unmapped (tmux nested toggle); go-to-definition is `gd`.
 --
 -- LAUNCH.JSON is the source of truth. nvim-dap reads ./.vscode/launch.json (relative to the
@@ -66,6 +67,8 @@
 --   A plugin that `require("dap")`s from its own setup and has its own load triggers may instead
 --   stay lazy on those (easy-dotnet: C# buffers / :Dotnet / <leader>n, see plugins/dotnet.lua).
 --   .NET (#10): <leader>n... keys, launch.json "coreclr" runs on dncdbg (myconfig/dotnet.lua).
+--   `detachOnStop = true` in a configuration makes stop (Shift-F5, <leader>dt, :DapTerminate, dap-ui)
+--   detach instead of killing the debuggee (container attach sets it, myconfig/dotnet_container.lua).
 --   JS/Chrome (#15): reference for a function adapter + enrich_config + opts-function spec:
 --   myconfig/dap_js.lua + plugins/dap_js.lua (launch.json "chrome"/"node", dedicated Chrome profile).
 --   require("myconfig.dap").register({ adapters =, aliases =, configurations = }) does the same at
@@ -360,6 +363,25 @@ function M.setup(opts)
       end
     end
     return config
+  end
+
+  -- detachOnStop: no `terminate` request, and every disconnect keeps the debuggee running.
+  d.listeners.after.initialize["myconfig-detach"] = function(session)
+    if not (session.config and session.config.detachOnStop) then
+      return
+    end
+    session.capabilities = session.capabilities or {}
+    session.capabilities.supportsTerminateRequest = false
+    local disconnect = session.disconnect
+    session.disconnect = function(self, args, cb)
+      args = vim.tbl_extend("force", args or {}, { terminateDebuggee = false })
+      return disconnect(self, args, function(...)
+        vim.notify("Detached (process keeps running)", vim.log.levels.INFO)
+        if cb then
+          cb(...)
+        end
+      end)
+    end
   end
 
   local function open_ui()

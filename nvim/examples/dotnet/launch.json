@@ -1,0 +1,82 @@
+// Example .vscode/launch.json: attach to a .NET app in a docker/podman container (nvim-dap with
+// myconfig/dotnet_container.lua; the same file works in VSCode with the C# extension).
+// Copy to <project>/.vscode/launch.json, adjust the container names / paths, start nvim at the
+// project root. Comments and trailing commas are fine (JSONC).
+//
+// You do not need this file for the common case: <leader>nc (or F5 -> ".NET: attach to
+// container") lists the running containers and does everything below automatically. Use it to
+// pin a container, a source map or debugger options per project.
+//
+// PREREQUISITES
+//   dev-dncdbg-setup                  once: dncdbg builds (glibc, glibc-2.34 compat, musl) in
+//                                     ~/.local/share/dncdbg
+//   dev-compose-debug                 start the compose project with those builds mounted at
+//                                     /dbg (optional: without /dbg nvim copies them in)
+//
+// nvim specifics for docker/podman `exec` pipes:
+//   * "debuggerPath" may be omitted: the build that runs in the container is picked (from /dbg,
+//     else copied to /.dncdbg). In VSCode set it, e.g. "/dbg/linux-x64/dncdbg"
+//     (linux-x64-compat for .NET 8/9 Debian 12 images, linux-musl-x64 for alpine).
+//   * "processId": "${command:pickRemoteProcess}" (or no processId) -> the .NET processes in the
+//     container; "${command:pickProcess}" would list HOST processes.
+//   * no "-u"/"--user" in pipeArgs -> "--user <uid of the target>" is added (dncdbg must run as
+//     the target's user).
+//   * Stop (Shift-F5) detaches; "detachOnStop": false kills the process instead.
+//
+// sourceFileMap: container (PDB) path prefix -> host path. The compose service below mounts
+// ./WebApi/WebApi at /src, so /src/Program.cs is ${workspaceFolder}/WebApi/WebApi/Program.cs.
+// Without sourceFileMap nvim derives it from the container's bind mounts.
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Attach: webapi container (docker)",
+      "type": "coreclr",
+      "request": "attach",
+      "processId": "${command:pickRemoteProcess}",
+      "pipeTransport": {
+        "pipeProgram": "docker",
+        // compose container name: <project>-<service>-1
+        "pipeArgs": ["exec", "-i", "myproject-webapi-1"],
+        "pipeCwd": "${workspaceFolder}",
+      },
+      "sourceFileMap": { "/src": "${workspaceFolder}/WebApi/WebApi" },
+    },
+    {
+      "name": "Attach: webapi container (podman)",
+      "type": "coreclr",
+      "request": "attach",
+      "processId": "${command:pickRemoteProcess}",
+      "pipeTransport": {
+        "pipeProgram": "podman",
+        "pipeArgs": ["exec", "-i", "myproject-webapi-1"],
+        "pipeCwd": "${workspaceFolder}",
+      },
+      "sourceFileMap": { "/src": "${workspaceFolder}/WebApi/WebApi" },
+    },
+    {
+      // Any container by name. Breakpoints need a Debug build in the container (attaching to a
+      // Release build cannot disable JIT optimizations, so they never bind). Here the image was
+      // built with `COPY . .` in /src, so /src maps to the project root.
+      "name": "Attach: container by name",
+      "type": "coreclr",
+      "request": "attach",
+      "processId": "${command:pickRemoteProcess}",
+      "pipeTransport": {
+        "pipeProgram": "docker",
+        "pipeArgs": ["exec", "-i", "${input:container}"],
+        // VSCode only: "debuggerPath": "/dbg/linux-x64-compat/dncdbg",
+        // "debuggerArgs": ["--interpreter=vscode", "--log=/tmp/dncdbg.log"],
+      },
+      "sourceFileMap": { "/src": "${workspaceFolder}" },
+    },
+  ],
+  "inputs": [
+    {
+      "id": "container",
+      "type": "promptString",
+      "description": "Container name or ID",
+      "default": "myproject-webapi-1",
+    },
+  ],
+}
