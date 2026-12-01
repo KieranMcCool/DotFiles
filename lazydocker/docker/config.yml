@@ -7,3 +7,17 @@
 commandTemplates:
   # lazydocker falls back to docker-compose by itself if `docker compose version` fails.
   dockerCompose: docker compose
+# Custom commands (`c` on a selected container or service). lazydocker's built-in lists are empty
+# (v0.25), so setting them loses nothing. DEV_COMPOSE is exported by dev-lazydocker (else
+# dev-compose on PATH); the menu opens for the project of lazydocker's working directory.
+customCommands:
+  containers:
+    - name: compose menu (dev-compose)
+      attach: true
+      shell: true
+      command: '"${DEV_COMPOSE:-dev-compose}"'
+  services:
+    - name: compose menu (dev-compose)
+      attach: true
+      shell: true
+      command: '"${DEV_COMPOSE:-dev-compose}"'

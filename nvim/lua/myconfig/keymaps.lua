@@ -57,10 +57,16 @@ map("n", "<leader>th", "<cmd>ToggleTerm direction=horizontal<CR>", opts("Horizon
 map("n", "<leader>tv", "<cmd>ToggleTerm direction=vertical<CR>", opts("Vertical terminal"))
 map("n", "<leader>ts", "<cmd>split | terminal<CR>", opts("Terminal in split"))
 
--- Popups mirroring tmux prefix+D/G/S (myconfig.popups: tmux popup inside tmux, float outside)
+-- Popups mirroring tmux prefix+D/C/G/S (myconfig.popups: tmux popup inside tmux, float outside)
 map("n", "<leader>D", function()
   require("myconfig.popups").open({ "dev-lazydocker" }, { title = "containers", env = { "DEV_CONTAINER_ENGINE" } })
 end, opts("Containers (lazydocker)"))
+map("n", "<leader>C", function()
+  require("myconfig.popups").open({ "dev-compose" }, {
+    title = "compose",
+    env = { "DEV_CONTAINER_ENGINE", "DEV_COMPOSE_CMD", "COMPOSE_FILE", "COMPOSE_PROFILES" },
+  })
+end, opts("Compose services menu"))
 map("n", "<leader>G", function()
   require("myconfig.git").lazygit()
 end, opts("Git (lazygit)"))

@@ -7,8 +7,23 @@
 # Known gap (accepted): under podman the compose Services panel may stay empty or partial.
 # lazydocker builds it from com.docker.compose.* container labels plus `<compose> config --services`,
 # which podman-compose does not reproduce faithfully. Containers, images, volumes and networks
-# work; manage compose projects from the containers panel (a compose action menu is ticket #22).
+# work; for compose services use the compose menu: `c` -> "compose menu (dev-compose)" below,
+# prefix+C in tmux, <leader>C in nvim, or `dev-compose` in a shell (up/down/restart/stop/logs/exec).
 # yaml-language-server: $schema=https://json.schemastore.org/lazydocker.json
 commandTemplates:
   # `podman compose` (podman >= 4.7) delegates to docker-compose or podman-compose.
   dockerCompose: podman compose
+# Custom commands (`c` on a selected container or service). lazydocker's built-in lists are empty
+# (v0.25), so setting them loses nothing. DEV_COMPOSE is exported by dev-lazydocker (else
+# dev-compose on PATH); the menu opens for the project of lazydocker's working directory.
+customCommands:
+  containers:
+    - name: compose menu (dev-compose)
+      attach: true
+      shell: true
+      command: '"${DEV_COMPOSE:-dev-compose}"'
+  services:
+    - name: compose menu (dev-compose)
+      attach: true
+      shell: true
+      command: '"${DEV_COMPOSE:-dev-compose}"'

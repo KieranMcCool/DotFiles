@@ -1,4 +1,4 @@
--- Popup tools mirroring the tmux popups (prefix+D/G/S): <leader>D/G/S in nvim.
+-- Popup tools mirroring the tmux popups (prefix+D/C/G/S): <leader>D/C/G/S in nvim.
 --
 --   require("myconfig.popups").open({ "dev-lazydocker" }, { title = "containers", env = { "DEV_CONTAINER_ENGINE" } })
 --
@@ -142,6 +142,9 @@ function M.float_term(argv, opts)
     notify_error(("could not start %s: %s"):format(argv[1], ok and job or tostring(job)))
     return
   end
+  -- The global terminal-mode <Esc> (-> normal mode, keymaps.lua) would swallow Esc here; the
+  -- popup tools need it (fzf quits on Esc, lazygit cancels with it). <C-\><C-n> still leaves.
+  vim.keymap.set("t", "<Esc>", "<Esc>", { buffer = buf, nowait = true, desc = "Send Esc to the popup tool" })
   vim.cmd.startinsert()
   return {
     buf = buf,

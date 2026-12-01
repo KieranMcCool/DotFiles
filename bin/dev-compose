@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# dev-compose: fzf menu for the compose services of the current project (docker or podman).
+#
+# Usage: dev-compose [-f FILE]... [--profile P]... [ACTION [SERVICE...]]
+#   (no ACTION)        the menu (needs fzf)
+#   up [SERVICE..]     up -d (no SERVICE: the whole project = up-all)
+#   down [SERVICE..]   down SERVICE.. (stop + remove their containers; no SERVICE: down-all)
+#   restart|stop [SERVICE..]   (no SERVICE: every service)
+#   logs [SERVICE..]   logs -f --tail 200 (Ctrl-C ends it)
+#   exec SERVICE       shell in SERVICE (bash, else sh)
+#   ps                 ps -a
+#   up-all / down-all  up -d / down for the whole project (down-all includes every profile)
+#   --services         print the service names (all profiles), one per line
+#   --print            print directory, engine and compose command; run nothing
+#   -f FILE            compose file(s) to use instead of discovering them (like compose's -f)
+#   --profile P        enable profile P (like compose's --profile)
+#   -h, --help         this text
+# Bound to prefix+C (tmux, via tmux-popup) and <leader>C (nvim); lazydocker (prefix+D) has it as a
+# custom command too (`c` on a container or service: "compose menu (dev-compose)").
+#
+# Menu: services of the project with their state (`-` = no container; `(profile)` = only in an
+# inactive profile). Tab selects several, alt-a toggles all. Enter = pick an action for the
+# selection (or the service under the cursor); shortcuts: alt-u up, alt-d down, alt-r restart,
+# alt-s stop, alt-l logs, alt-e exec, ctrl-r reload, Esc quit. The preview shows ps + the last log
+# lines. After an action you are back in the menu (the header shows how it went; errors wait for a
+# key). Ctrl-C in logs/exec returns to the menu.
+#
+# Project: with -f (or COMPOSE_FILE in the environment) compose runs in the current directory.
+# Otherwise the first directory from $PWD up to the git toplevel holding compose.yaml|compose.yml|
+# docker-compose.yaml|docker-compose.yml (or a .env with COMPOSE_FILE=) is used and compose runs
+# there without -f, so compose.override.* and .env (COMPOSE_FILE, COMPOSE_PROFILES,
+# COMPOSE_PROJECT_NAME) apply exactly as for a plain `docker compose` in that directory.
+#
+# Engine: dev-container-engine (DEV_CONTAINER_ENGINE=docker|podman forces it; for prefix+C put it in
+# the tmux environment: set-environment -g DEV_CONTAINER_ENGINE podman). Compose command:
+# `docker compose` / docker-compose, `podman compose` / podman-compose; DEV_COMPOSE_CMD overrides
+# (word-split, e.g. DEV_COMPOSE_CMD=podman-compose). This is the podman answer to lazydocker's
+# Services panel, which stays empty or partial under podman. `podman compose` with the docker-compose
+# provider needs the podman API socket: it is started like in dev-lazydocker (systemctl --user start
+# podman.socket, else a temporary `podman system service` that stops when dev-compose exits;
+# containers keep running).
+#
+# Exit: the action's status (menu: 0); 1 engine, compose command, compose file or fzf unavailable;
+#       2 usage or invalid DEV_CONTAINER_ENGINE.
+
+set -u
+
+SELF=$(readlink -f "$0")
+SELF_DIR=${SELF%/*}
+REPO=${SELF_DIR%/*}
+DC_PREFIX=dev-compose
+# shellcheck source=SCRIPTDIR/../lib/dev-container.sh
+. "$REPO/lib/dev-container.sh"
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$SELF"; }
+
+die_usage() {
+    printf "dev-compose: %s (see 'dev-compose --help')\n" "$1" >&2
+    exit 2
+}
+
+# --- context ------------------------------------------------------------------------------------
+# workdir: where compose runs. C: compose command + -f/--profile args. allprof: 1 if the compose
+# command understands `--profile '*'` (docker compose and podman compose via docker-compose do).
+
+# Preview / internal calls get the context from the menu through _DEV_COMPOSE_CTX (newline-separated:
+# workdir, allprof, compose argv...), so they skip engine detection.
+load_ctx() {
+    local ctx=()
+    mapfile -t ctx <<<"$_DEV_COMPOSE_CTX"
+    workdir=${ctx[0]}
+    allprof=${ctx[1]}
+    C=("${ctx[@]:2}")
+    cd "$workdir" || exit 1
+}
+
+preview() {
+    load_ctx
+    "${C[@]}" ps -a --format 'table {{.Name}}\t{{.Image}}\t{{.Status}}' "$1" 2>/dev/null ||
+        "${C[@]}" ps -a "$1" 2>&1
+    printf '\n'
+    "${C[@]}" logs --no-color --tail 20 "$1" 2>&1
+}
+
+files=() profiles=() action="" mode=run
+while [ $# -gt 0 ]; do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        -f) [ $# -ge 2 ] || die_usage "-f needs a file"; files+=("$2"); shift 2 ;;
+        -f*) files+=("${1#-f}"); shift ;;
+        --profile) [ $# -ge 2 ] || die_usage "--profile needs a name"; profiles+=("$2"); shift 2 ;;
+        --profile=*) profiles+=("${1#--profile=}"); shift ;;
+        --services) mode=services; shift ;;
+        --print) mode=print; shift ;;
+        --preview)
+            [ $# -ge 2 ] && [ -n "${_DEV_COMPOSE_CTX:-}" ] || die_usage "--preview is internal (used by the menu)"
+            preview "$2"
+            exit 0 ;;
+        --) shift; break ;;
+        -*) die_usage "unknown option $1" ;;
+        *) break ;;
+    esac
+done
+if [ $# -gt 0 ]; then
+    action=$1
+    shift
+    case $action in
+        up|down|restart|stop|logs|exec|ps|up-all|down-all) ;;
+        *) die_usage "unknown action '$action'" ;;
+    esac
+    [ "$action" != exec ] || [ $# -ge 1 ] || die_usage "exec needs a SERVICE"
+fi
+
+dc_install_traps
+dc_load_engine
+dc_compose_cmd || dc_fail 1 "$DC_PREFIX" "no compose command for $DEV_CONTAINER_ENGINE." \
+    "docker: the compose plugin (docker compose) or docker-compose" \
+    "podman: podman compose with a provider (docker-compose plugin or podman-compose)" \
+    "or set DEV_COMPOSE_CMD"
+
+workdir=$PWD
+if [ ${#files[@]} -eq 0 ] && [ -z "${COMPOSE_FILE:-}" ]; then
+    workdir=$(dc_find_compose_dir) || dc_fail 1 "$DC_PREFIX" \
+        "no compose file between $PWD and $(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")."
+fi
+cd "$workdir" || exit 1
+
+C=("${DC_COMPOSE[@]}")
+for f in "${files[@]}"; do C+=(-f "$f"); done
+for p in "${profiles[@]}"; do C+=(--profile "$p"); done
+
+if [ "$mode" = print ]; then
+    printf 'dir:     %s\nengine:  %s\ncompose: %s\n' "$workdir" "$DEV_CONTAINER_ENGINE" "${C[*]}"
+    [ "$DC_COMPOSE_NEEDS_SOCKET" = 0 ] || printf 'socket:  %s (podman API, started if missing)\n' "${DOCKER_HOST#unix://}"
+    exit 0
+fi
+
+# Services: active ones, then those only in inactive profiles (marked). Sets services, extras.
+load_services() {
+    local out all s
+    out=$("${C[@]}" config --services 2>&1) ||
+        dc_fail 1 "$DC_PREFIX" "'${C[*]} config --services' failed in $workdir:" "$out"
+    services=$(sort <<<"$out") extras="" allprof=0
+    if all=$("${C[@]}" --profile '*' config --services 2>/dev/null); then
+        allprof=1
+        while IFS= read -r s; do
+            [ -n "$s" ] && ! grep -qxF -- "$s" <<<"$services" && extras+="$s"$'\n'
+        done < <(sort <<<"$all")
+    fi
+}
+
+if [ "$mode" = services ]; then
+    load_services
+    printf '%s\n' "$services" "${extras%$'\n'}" | sed '/^$/d'
+    exit 0
+fi
+
+if [ "$DEV_CONTAINER_ENGINE" = podman ] && [ "$DC_COMPOSE_NEEDS_SOCKET" = 1 ]; then
+    dc_require_podman_socket
+fi
+
+# --- actions ------------------------------------------------------------------------------------
+
+# run_action ACTION [SERVICE...]: runs compose in the foreground and returns its status. Ctrl-C ends
+# only the child (logs -f / exec), not dev-compose: while it runs, the INT trap just sets
+# interrupted=1 (a caught signal is reset to the default in the child, an ignored one would not be).
+run_action() {
+    local act=$1 cmd rc
+    shift
+    case $act in
+        up) [ $# -gt 0 ] || { run_action up-all; return; }; cmd=(up -d "$@") ;;
+        down) [ $# -gt 0 ] || { run_action down-all; return; }; cmd=(down "$@") ;;
+        restart|stop) cmd=("$act" "$@") ;;
+        logs) cmd=(logs -f --tail 200 "$@") ;;
+        exec) cmd=(exec "$1" sh -c 'command -v bash >/dev/null 2>&1 && exec bash || exec sh') ;;
+        ps) cmd=(ps -a) ;;
+        up-all) cmd=(up -d) ;;
+        down-all)
+            [ -n "${allprof:-}" ] || allprof=$("${C[@]}" --profile '*' config --services >/dev/null 2>&1 && echo 1 || echo 0)
+            if [ "$allprof" = 1 ]; then cmd=(--profile '*' down); else cmd=(down); fi ;;
+    esac
+    cmd=("${C[@]}" "${cmd[@]}")
+    printf 'dev-compose: (in %s) %s\n' "$workdir" "${cmd[*]}" >&2
+    interrupted=0
+    trap 'interrupted=1' INT
+    "${cmd[@]}"
+    rc=$?
+    trap 'exit 130' INT
+    return "$rc"
+}
+
+if [ -n "$action" ]; then
+    run_action "$action" "$@"
+    exit $?
+fi
+
+# --- menu ---------------------------------------------------------------------------------------
+
+command -v fzf >/dev/null 2>&1 || dc_fail 1 "$DC_PREFIX" "fzf is not installed (needed for the menu)." \
+    "Without it: dev-compose ACTION [SERVICE...]  (dev-compose --help)"
+
+load_services
+_DEV_COMPOSE_CTX=$(printf '%s\n' "$workdir" "$allprof" "${C[@]}")
+export _DEV_COMPOSE_CTX
+
+# Menu lines: "NAME<TAB>padded name, coloured state, profile marker"; fzf shows fields 2.. only.
+menu_lines() {
+    local states width=8 s st
+    states=$("${C[@]}" ps -a --format '{{.Service}}\t{{.State}}' 2>/dev/null) || states=""
+    while IFS= read -r s; do [ "${#s}" -le "$width" ] || width=${#s}; done <<<"$services"$'\n'"$extras"
+    while IFS= read -r s; do
+        [ -n "$s" ] || continue
+        st=$(awk -F '\t' -v s="$s" '$1 == s && !seen[$2]++ { printf "%s%s", (n++ ? "," : ""), $2 }' <<<"$states")
+        case $st in
+            "") st=$'\e[2m-\e[0m' ;;
+            *running*) st=$'\e[32m'"$st"$'\e[0m' ;;
+            *exited*|*dead*) st=$'\e[31m'"$st"$'\e[0m' ;;
+            *) st=$'\e[33m'"$st"$'\e[0m' ;;
+        esac
+        printf '%s\t%-*s  %s' "$s" "$width" "$s" "$st"
+        if grep -qxF -- "$s" <<<"$extras"; then printf '  \e[2m(profile)\e[0m'; fi
+        printf '\n'
+    done <<<"$services"$'\n'"$extras"
+}
+
+pick_action() { # SERVICE... -> prints the chosen action (empty: back)
+    printf '%-9s %s\n' \
+        up "start (up -d)" \
+        down "stop and remove the containers (down)" \
+        restart "restart" \
+        stop "stop, keep the containers" \
+        logs "follow the logs (Ctrl-C: back to the menu)" \
+        exec "shell in the first selected service" \
+        ps "list the project's containers (ps -a)" \
+        up-all "start the whole project (up -d)" \
+        down-all "stop and remove the whole project, all profiles (down)" |
+        fzf --nth 1 --no-sort --reverse --prompt 'action> ' \
+            --header "services: $*  (Esc: back)" --header-first | cut -d ' ' -f1
+}
+
+home=${HOME:-/nonexistent}
+case $workdir in "$home"/*) shown="~${workdir#"$home"}" ;; *) shown=$workdir ;; esac
+last="" back="Press any key to return to the menu..."
+while :; do
+    header="${C[*]} @ $shown"$'\n'
+    header+="Enter actions  alt-u up  alt-d down  alt-r restart  alt-s stop  alt-l logs  alt-e exec"
+    header+=$'\n'"Tab select  alt-a all  ctrl-r reload  Esc quit"
+    [ -z "$last" ] || header+=$'\n'"last: $last"
+    out=$(menu_lines | fzf --multi --ansi --delimiter '\t' --with-nth 2.. --no-sort --reverse \
+        --prompt 'compose> ' --header "$header" --header-first \
+        --expect alt-u,alt-d,alt-r,alt-s,alt-l,alt-e,ctrl-r --bind alt-a:toggle-all \
+        --preview "'$SELF' --preview {1}" --preview-window 'right,50%,wrap')
+    rc=$?
+    [ "$rc" -ne 130 ] || exit 0
+    [ "$rc" -ne 2 ] || dc_fail 1 "$DC_PREFIX" "fzf failed (exit 2)."
+    key=$(head -n 1 <<<"$out")
+    mapfile -t sel < <(tail -n +2 <<<"$out" | cut -f1 | sed '/^$/d')
+    case $key in
+        ctrl-r) load_services; last=""; continue ;;
+        alt-u) act=up ;;
+        alt-d) act=down ;;
+        alt-r) act=restart ;;
+        alt-s) act=stop ;;
+        alt-l) act=logs ;;
+        alt-e) act="exec" ;;
+        *) [ ${#sel[@]} -gt 0 ] || continue; act=$(pick_action "${sel[@]}"); [ -n "$act" ] || continue ;;
+    esac
+    case $act in
+        up-all|down-all|ps) sel=() ;;
+        *) [ ${#sel[@]} -gt 0 ] || continue ;;
+    esac
+    [ "$act" != exec ] || sel=("${sel[0]}")
+    run_action "$act" "${sel[@]}"
+    rc=$?
+    last="$act${sel[*]:+ ${sel[*]}}"
+    # Ctrl-C is the normal way out of logs/exec (podman compose then exits 1, not 130).
+    case $act:$rc:$interrupted in
+        ps:*) last+=" (exit $rc)"; dc_pause "$back" ;;
+        logs:*:1|exec:*:1|logs:130:*|exec:130:*|*:0:*) last+=" ok" ;;
+        *) last+=" FAILED (exit $rc)"; dc_pause "$back" ;;
+    esac
+done

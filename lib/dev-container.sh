@@ -1,6 +1,6 @@
 # shellcheck shell=bash disable=SC2034 # globals are read by the sourcing script
-# lib/dev-container.sh: shared helpers for the container wrappers in bin/ (dev-compose-debug, and
-# dev-lazydocker / dev-compose once they are moved onto it). Sourced, never executed; lives outside
+# lib/dev-container.sh: shared helpers for the container wrappers in bin/ (dev-lazydocker,
+# dev-compose, dev-compose-debug). Sourced, never executed; lives outside
 # bin/ because install.sh links every bin/* entry into ~/.bin. Callers find it through their own
 # resolved path:
 #     SELF=$(readlink -f "$0"); SELF_DIR=${SELF%/*}; REPO=${SELF_DIR%/*}
@@ -15,12 +15,14 @@
 #                 DC_COMPOSE_NEEDS_SOCKET  1 if DC_COMPOSE talks to the podman API socket
 #
 # Functions:
-#   dc_pause                         wait for a key when on a terminal (keeps popups readable)
+#   dc_pause [MSG]                   wait for a key when on a terminal (keeps popups readable);
+#                                    MSG defaults to "Press any key to close..."
 #   dc_fail CODE PREFIX MSG [LINE..] print "PREFIX: MSG", indented LINEs, the doctor hint; pause; exit
 #   dc_install_traps                 EXIT -> dc_cleanup; HUP/INT/TERM -> exit 129/130/143
 #   dc_cleanup                       stop the transient podman service (if any)
 #   dc_load_engine                   eval `dev-container-engine --env` (exit 1/2 via dc_fail)
 #   dc_ensure_podman_socket          make sure ${DOCKER_HOST#unix://} exists (rc 1 if impossible)
+#   dc_require_podman_socket         dc_ensure_podman_socket, else dc_fail 1 with the usual fixes
 #   dc_compose_cmd                   pick the compose command for $DEV_CONTAINER_ENGINE (rc 1: none)
 #   dc_find_compose_dir [START]      print the first dir from START ($PWD) up to the git toplevel that
 #                                    holds a compose file (or a .env with COMPOSE_FILE=); rc 1: none
@@ -41,7 +43,7 @@ dc_doctor() {
 # Keep messages on screen inside a popup (display-popup -E closes as soon as we exit).
 dc_pause() {
     if [ -t 0 ] && [ -t 1 ]; then
-        printf '\nPress any key to close...' >&2
+        printf '\n%s' "${1:-Press any key to close...}" >&2
         read -rsn1 _ || true
         printf '\n' >&2
     fi
@@ -127,11 +129,25 @@ dc_ensure_podman_socket() {
     fi
     echo "$DC_PREFIX: starting a temporary 'podman system service' (stops when this closes)..." >&2
     mkdir -p "${sock%/*}" 2>/dev/null
-    podman system service --time=0 "unix://$sock" </dev/null >/dev/null 2>&1 &
+    # Own session (setsid execs in place, so $! stays its PID): a Ctrl-C in this terminal goes to the
+    # whole foreground process group and would stop the service too (podman handles SIGINT even when
+    # started ignored), e.g. when ending `compose logs -f` in dev-compose. dc_cleanup stops it.
+    if command -v setsid >/dev/null 2>&1; then
+        setsid podman system service --time=0 "unix://$sock" </dev/null >/dev/null 2>&1 &
+    else
+        podman system service --time=0 "unix://$sock" </dev/null >/dev/null 2>&1 &
+    fi
     dc_svc_pid=$!
     dc_wait_for_socket "$sock" 50 && return 0
     dc_cleanup
     return 1
+}
+
+dc_require_podman_socket() {
+    dc_ensure_podman_socket || dc_fail 1 "$DC_PREFIX" \
+        "podman API socket ${DOCKER_HOST#unix://} is not available and could not be started." \
+        "Fix: systemctl --user enable --now podman.socket" \
+        "  or (no systemd): podman system service --time=0 $DOCKER_HOST &"
 }
 
 # Compose command for $DEV_CONTAINER_ENGINE; DEV_COMPOSE_CMD (word-split) overrides.

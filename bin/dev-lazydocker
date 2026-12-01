@@ -21,7 +21,9 @@
 #
 # Config: CONFIG_DIR=<repo>/lazydocker/<engine> (config.yml there sets the compose command), so a
 # personal ~/.config/lazydocker/config.yml is ignored here: edit the repo files, or set
-# DEV_LAZYDOCKER_CONFIG_DIR to use another directory.
+# DEV_LAZYDOCKER_CONFIG_DIR to use another directory. Both configs add a custom command (`c` on a
+# container or service) "compose menu (dev-compose)": the compose services menu (also prefix+C),
+# which covers the Services panel gap under podman.
 #
 # WSL2: Docker Desktop needs WSL integration enabled for this distro (then docker is detected as on
 # Linux). Podman inside the distro works best with systemd ([boot] systemd=true in /etc/wsl.conf);
@@ -38,110 +40,24 @@ set -u
 SELF=$(readlink -f "$0")
 SELF_DIR=${SELF%/*}
 REPO=${SELF_DIR%/*}
+DC_PREFIX=dev-lazydocker
+# shellcheck source=SCRIPTDIR/../lib/dev-container.sh
+. "$REPO/lib/dev-container.sh"
 
 usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$SELF"; }
 
-if [ -x "$SELF_DIR/dotfiles-doctor" ]; then doctor=$SELF_DIR/dotfiles-doctor; else doctor=dotfiles-doctor; fi
-
-# Keep messages on screen inside a popup (display-popup -E closes as soon as we exit).
-pause() {
-    if [ -t 0 ] && [ -t 1 ]; then
-        printf '\nPress any key to close...' >&2
-        read -rsn1 _ || true
-        printf '\n' >&2
-    fi
-}
-
-fail() {
-    local code=$1 line
-    printf 'dev-lazydocker: %s\n' "$2" >&2
-    shift 2
-    for line in "$@"; do printf '  %s\n' "$line" >&2; done
-    printf "Run '%s' to check your container setup.\n" "$doctor" >&2
-    pause
-    exit "$code"
-}
-
-svc_pid=""
-cleanup() {
-    if [ -n "$svc_pid" ]; then
-        kill "$svc_pid" 2>/dev/null
-        wait "$svc_pid" 2>/dev/null
-    fi
-}
-trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-# wait_for_socket PATH TENTHS: poll until PATH is a socket (and, if set, $svc_pid is alive).
-wait_for_socket() {
-    local i=0
-    while [ "$i" -lt "$2" ]; do
-        [ -S "$1" ] && return 0
-        if [ -n "$svc_pid" ] && ! kill -0 "$svc_pid" 2>/dev/null; then return 1; fi
-        sleep 0.1
-        i=$((i + 1))
-    done
-    [ -S "$1" ]
-}
-
-# Make sure the podman API socket behind $DOCKER_HOST exists (see header).
-ensure_podman_socket() {
-    local sock=${DOCKER_HOST#unix://}
-    [ -S "$sock" ] && return 0
-    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 &&
-        systemctl --user show-environment >/dev/null 2>&1; then
-        echo "dev-lazydocker: starting podman.socket for this login session..." >&2
-        if systemctl --user start podman.socket >/dev/null 2>&1 && wait_for_socket "$sock" 30; then
-            return 0
-        fi
-    fi
-    echo "dev-lazydocker: starting a temporary 'podman system service' (stops when this closes)..." >&2
-    mkdir -p "${sock%/*}" 2>/dev/null
-    podman system service --time=0 "unix://$sock" </dev/null >/dev/null 2>&1 &
-    svc_pid=$!
-    wait_for_socket "$sock" 50 && return 0
-    cleanup
-    svc_pid=""
-    return 1
-}
+dc_install_traps
 
 case "${1:-}" in
     --help) usage; exit 0 ;;
 esac
 
-command -v lazydocker >/dev/null 2>&1 || fail 1 "lazydocker is not installed."
+command -v lazydocker >/dev/null 2>&1 || dc_fail 1 "$DC_PREFIX" "lazydocker is not installed."
 
-if [ -x "$SELF_DIR/dev-container-engine" ]; then
-    helper=$SELF_DIR/dev-container-engine
-elif command -v dev-container-engine >/dev/null 2>&1; then
-    helper=dev-container-engine
-else
-    fail 1 "dev-container-engine not found (expected next to this script or on PATH)."
-fi
-
-out=$("$helper" --env 2>&1)
-rc=$?
-case $rc in
-    0) ;;
-    2) fail 2 "${out#dev-container-engine: }" ;;
-    *) fail 1 "no container engine available: ${out#dev-container-engine: }" ;;
-esac
-# On success stdout holds only `export NAME=<%q value>` lines; evaluate just those.
-while IFS= read -r line; do
-    case $line in "export "*) eval "$line" ;; esac
-done <<<"$out"
-case "${DEV_CONTAINER_ENGINE:-}" in
-    docker|podman) ;;
-    *) fail 1 "unexpected output from $helper --env: $out" ;;
-esac
+dc_load_engine
 
 if [ "${DEV_CONTAINER_ENGINE:-}" = podman ]; then
-    ensure_podman_socket || fail 1 \
-        "podman API socket ${DOCKER_HOST#unix://} is not available and could not be started." \
-        "Fix: systemctl --user enable --now podman.socket" \
-        "  or (no systemd): podman system service --time=0 $DOCKER_HOST &"
+    dc_require_podman_socket
     if [ -x "$REPO/lazydocker/podman-bin/docker" ] &&
         ! { command -v docker >/dev/null 2>&1 && timeout 3 docker --version 2>&1 | grep -qi podman; }; then
         PATH=$REPO/lazydocker/podman-bin:$PATH
@@ -155,11 +71,14 @@ elif [ -d "$REPO/lazydocker/$DEV_CONTAINER_ENGINE" ]; then
     export CONFIG_DIR=$REPO/lazydocker/$DEV_CONTAINER_ENGINE
 fi
 
+# For the "compose menu (dev-compose)" custom command in lazydocker/*/config.yml.
+export DEV_COMPOSE=$SELF_DIR/dev-compose
+
 # Run as a child (not exec) so the cleanup trap can stop a transient podman service.
 lazydocker "$@"
 rc=$?
 if [ "$rc" -ne 0 ]; then
     echo "dev-lazydocker: lazydocker exited with status $rc" >&2
-    pause
+    dc_pause
 fi
 exit "$rc"
