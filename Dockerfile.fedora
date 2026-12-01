@@ -1,33 +1,35 @@
 FROM fedora:latest
 
-# Install basic utilities
-RUN dnf install -y bash zsh neovim cronie git sudo curl nodejs npm && \
+# UTF-8 locale: tmux draws ASCII borders and mangles nvim's glyphs without one.
+ENV LANG=C.UTF-8
+
+# Bootstrap: shells, sudo, cron.
+RUN dnf install -y bash zsh sudo cronie && \
     dnf clean all
 
-# Create a user for testing
-RUN useradd -ms /bin/bash testuser
+# Workflow dependencies (tmux, nvim, fzf, ripgrep, treesitter/Mason build tools, lazygit, ...).
+# Only the script is copied here, so editing the rest of the repo keeps this layer cached.
+COPY bin/dotfiles-deps /tmp/dotfiles-deps
+RUN /tmp/dotfiles-deps system && rm /tmp/dotfiles-deps && dnf clean all
 
-# Allow testuser to use the package manager only
-RUN echo 'testuser ALL=(ALL) NOPASSWD: /usr/bin/dnf' > /etc/sudoers.d/testuser && \
+# Create a user for testing; allow it to use the package manager only.
+RUN useradd -ms /bin/bash testuser && \
+    echo 'testuser ALL=(ALL) NOPASSWD: /usr/bin/dnf' > /etc/sudoers.d/testuser && \
     chmod 440 /etc/sudoers.d/testuser
 
 # Copy dotfiles repo into container and fix ownership (must be done as root)
-WORKDIR /home/testuser
 COPY . /home/testuser/dotfiles
-WORKDIR /home/testuser/dotfiles
-RUN chmod +x install.sh && \
+RUN chmod +x /home/testuser/dotfiles/install.sh && \
     chown -R testuser:testuser /home/testuser
 
 USER testuser
 WORKDIR /home/testuser/dotfiles
 
-# Run install script
+# Run install script (also installs the crontab from cron/cronfile)
 RUN ./install.sh install
 
-# Set up cron using the provided cronfile
-RUN crontab /home/testuser/.cronfile
-
-RUN nvim --headless "+Lazy! sync" +qa
+# Per-user setup: debugpy venv, Claude Code, nvim plugins (lazy-lock.json), parsers, Mason packages.
+RUN ./bin/dotfiles-deps user
 
 # Start bash by default
 CMD ["bash"]

@@ -8,8 +8,12 @@ return {
     build = ":TSUpdate",
     config = function()
       local langs = require("myconfig.treesitter").langs
-      -- Async; a no-op for parsers that are already installed.
-      require("nvim-treesitter").install(langs)
+      -- Async; a no-op for parsers that are already installed. Skipped under
+      -- `nvim --cmd "let g:myconfig_bootstrap = 1"` (bin/dotfiles-deps): myconfig.bootstrap
+      -- installs synchronously, and two installs racing on one parser both fail.
+      if not vim.g.myconfig_bootstrap then
+        require("nvim-treesitter").install(langs)
+      end
 
       -- Highlighting for any filetype that has a parser. Treesitter indentexpr is
       -- deliberately not enabled (vim's indent is kept).

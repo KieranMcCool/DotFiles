@@ -1,0 +1,385 @@
+#!/usr/bin/env bash
+# dotfiles-deps: install the tools the tmux + nvim dev workspace uses (the installing counterpart of
+# dotfiles-doctor, which only checks). Used by the Dockerfile.* images and on real machines.
+#
+# Usage: dotfiles-deps [system|user|all] [--groups LIST] [--dry-run] [-h|--help]
+#   system      distro packages + release-binary fallbacks; runs as root, or through sudo otherwise
+#   user        per-user setup, never sudo: debugpy venv, Claude Code CLI, nvim plugins (lazy-lock.json),
+#               treesitter parsers and Mason packages (needs ./install.sh install first: ~/.config/nvim)
+#   all         system, then user (default)
+#   --groups    comma-separated subset of: core,editor,git,python,sql,containers,agents (default: all)
+#   --dry-run   print the commands instead of running them (package availability is still queried)
+#
+# Families (same detection as dotfiles-doctor): fedora, ubuntu (debian), arch (manjaro), alpine.
+# Package names a release doesn't have are skipped with a note; the fallbacks below then fetch
+# GitHub release binaries for tools that are missing or too old (nvim >= 0.12, tree-sitter >= 0.25,
+# lazygit >= 0.43, lazydocker, go-sqlcmd) into /usr/local/bin (nvim: /opt/nvim).
+# .NET, Chrome and Codex are not installed (see dotfiles-doctor for their hints).
+#
+# Exit: 0 done, 1 a step failed, 2 usage error / unsupported distro.
+
+set -euo pipefail
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
+
+ALL_GROUPS=(core editor git python sql containers agents)
+MODE=all DRY=0 GROUPS_ARG=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        system|user|all) MODE=$1 ;;
+        --groups) [ $# -ge 2 ] || { usage >&2; exit 2; }; GROUPS_ARG=$2; shift ;;
+        --groups=*) GROUPS_ARG=${1#--groups=} ;;
+        --dry-run) DRY=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "dotfiles-deps: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+SELECTED=("${ALL_GROUPS[@]}")
+if [ -n "$GROUPS_ARG" ]; then
+    IFS=, read -r -a SELECTED <<<"$GROUPS_ARG"
+    for g in "${SELECTED[@]}"; do
+        [[ " ${ALL_GROUPS[*]} " == *" $g "* ]] || { echo "dotfiles-deps: unknown group '$g'" >&2; exit 2; }
+    done
+fi
+want() { [[ " ${SELECTED[*]} " == *" $1 "* ]]; }
+
+# --------------------------------------------------------------------------------------------
+# Platform (keep in sync with bin/dotfiles-doctor "Platform detection")
+# --------------------------------------------------------------------------------------------
+OS_ID="" OS_LIKE=""
+if [ -r /etc/os-release ]; then
+    OS_ID=$(. /etc/os-release && echo "${ID:-}")
+    OS_LIKE=$(. /etc/os-release && echo "${ID_LIKE:-}")
+fi
+FAMILY=unknown
+for w in $OS_ID $OS_LIKE; do
+    case "$w" in
+        fedora|rhel|centos|rocky|almalinux|alma) FAMILY=fedora ;;
+        ubuntu|debian|pop|linuxmint) FAMILY=ubuntu ;;
+        arch|manjaro|endeavouros) FAMILY=arch ;;
+        alpine) FAMILY=alpine ;;
+        *) continue ;;
+    esac
+    break
+done
+
+case "$(uname -m)" in
+    x86_64|amd64) ARCH_GO=x86_64 ARCH_NVIM=x86_64 ARCH_TS=x64 ARCH_SQL=amd64 ;;
+    aarch64|arm64) ARCH_GO=arm64 ARCH_NVIM=arm64 ARCH_TS=arm64 ARCH_SQL=arm64 ;;
+    *) ARCH_GO="" ARCH_NVIM="" ARCH_TS="" ARCH_SQL="" ;;
+esac
+MUSL=0
+[ "$FAMILY" = alpine ] && MUSL=1
+
+# --------------------------------------------------------------------------------------------
+# Package map: PKGS[<group>.<family>]. "a|b" = the first of a, b the repos have.
+# --------------------------------------------------------------------------------------------
+declare -A PKGS
+
+PKGS[core.alpine]="bash git curl ca-certificates tmux fzf ripgrep neovim procps ncurses ncurses-terminfo coreutils findutils util-linux less tar gzip unzip"
+PKGS[core.fedora]="git curl tmux fzf ripgrep neovim procps-ng ncurses less tar gzip unzip findutils util-linux"
+# neovim only if apt's is new enough (else the release tarball, see ensure_nvim)
+PKGS[core.ubuntu]="git curl ca-certificates tmux fzf ripgrep procps ncurses-bin ncurses-term less tar gzip unzip"
+PKGS[core.arch]="git curl tmux fzf ripgrep neovim procps-ng ncurses less tar gzip unzip"
+
+# tree-sitter-cli on ubuntu: apt's is older than 0.25 (ensure_tree_sitter fetches the release binary)
+# lua-language-server: Mason's build is glibc-only (nvim then skips it in Mason, myconfig/lsp.lua)
+PKGS[editor.alpine]="build-base tree-sitter-cli fd nodejs npm lua-language-server"
+PKGS[editor.fedora]="gcc make tree-sitter-cli fd-find nodejs npm"
+PKGS[editor.ubuntu]="build-essential fd-find nodejs npm"
+PKGS[editor.arch]="base-devel tree-sitter-cli fd nodejs npm"
+
+PKGS[git.alpine]="lazygit delta"
+PKGS[git.fedora]="lazygit git-delta"
+PKGS[git.ubuntu]="lazygit git-delta"
+PKGS[git.arch]="lazygit git-delta"
+
+PKGS[python.alpine]="python3"
+PKGS[python.fedora]="python3"
+PKGS[python.ubuntu]="python3 python3-venv"
+PKGS[python.arch]="python"
+
+PKGS[sql.alpine]="postgresql-client bzip2"
+PKGS[sql.fedora]="postgresql bzip2"
+PKGS[sql.ubuntu]="postgresql-client bzip2"
+PKGS[sql.arch]="postgresql bzip2"
+
+PKGS[containers.alpine]="lazydocker docker-cli podman"
+PKGS[containers.fedora]="docker-cli|moby-engine podman"
+PKGS[containers.ubuntu]="docker-cli|docker.io podman"
+PKGS[containers.arch]="lazydocker docker podman"
+
+# Claude Code's native binary on musl
+PKGS[agents.alpine]="libgcc libstdc++"
+
+# --------------------------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------------------------
+FAILED=()
+say() { printf '%s\n' "dotfiles-deps: $*"; }
+warn() { printf '%s\n' "dotfiles-deps: WARN: $*" >&2; }
+fail() { warn "$*"; FAILED+=("$*"); }
+
+run() {
+    printf '+ %s\n' "$*"
+    [ "$DRY" = 1 ] || "$@"
+}
+
+as_root() {
+    if [ "$(id -u)" = 0 ]; then run "$@"; else run sudo "$@"; fi
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+first_version() { head -n 1 | grep -oE '[0-9]+(\.[0-9]+)+' | head -n 1; }
+
+# ver_ge A B: true if version A >= B (same as dotfiles-doctor)
+ver_ge() {
+    local IFS=. i x y
+    local -a a b
+    read -r -a a <<<"$1"
+    read -r -a b <<<"$2"
+    for ((i = 0; i < ${#a[@]} || i < ${#b[@]}; i++)); do
+        x=${a[i]:-0}; x=${x//[!0-9]/}; x=$((10#${x:-0}))
+        y=${b[i]:-0}; y=${y//[!0-9]/}; y=$((10#${y:-0}))
+        ((x > y)) && return 0
+        ((x < y)) && return 1
+    done
+    return 0
+}
+
+# tool_ok CMD MIN: CMD is on PATH and its --version is >= MIN ("-" = any version)
+tool_ok() {
+    have "$1" || return 1
+    [ "$2" = - ] && return 0
+    local v
+    v=$("$1" --version 2>/dev/null | first_version) || true
+    [ -n "$v" ] && ver_ge "$v" "$2"
+}
+
+# pkg_available NAME: the configured repos have NAME
+pkg_available() {
+    case "$FAMILY" in
+        alpine) [ -n "$(apk search -qx "$1" 2>/dev/null)" ] ;;
+        # provides-aware: "nodejs"/"npm" are provided by nodejs22, nodejs22-npm, ...
+        fedora) [ -n "$(dnf -q repoquery --whatprovides "$1" 2>/dev/null | head -n 1)" ] || rpm -q --whatprovides "$1" >/dev/null 2>&1 ;;
+        ubuntu) [ -n "$(apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ && $2 != "(none)" {print $2}')" ] ;;
+        arch) pacman -Si "$1" >/dev/null 2>&1 || pacman -Qi "$1" >/dev/null 2>&1 ;;
+    esac
+}
+
+pkg_install() {
+    [ $# -gt 0 ] || return 0
+    case "$FAMILY" in
+        alpine) as_root apk add --no-cache "$@" ;;
+        fedora) as_root dnf install -y "$@" ;;
+        ubuntu) as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" ;;
+        arch) as_root pacman -S --needed --noconfirm "$@" ;;
+    esac
+}
+
+pkg_refresh() {
+    case "$FAMILY" in
+        ubuntu) as_root apt-get update ;;
+        alpine) as_root apk update ;;
+        arch) [ -d /var/lib/pacman/sync ] && compgen -G '/var/lib/pacman/sync/*.db' >/dev/null || as_root pacman -Sy ;;
+        fedora) : ;;
+    esac
+}
+
+TMP=""
+cleanup() { [ -z "$TMP" ] || rm -rf "$TMP"; }
+trap cleanup EXIT
+tmpdir() { [ -n "$TMP" ] || TMP=$(mktemp -d); }
+
+# fetch FILE URL: download with retries (GitHub's release CDN sometimes fails a request).
+fetch() { run curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors -o "$1" "$2"; }
+
+# Final URL of a GitHub "latest release" redirect -> its tag (e.g. v0.55.1).
+gh_latest_tag() {
+    local url
+    url=$(curl -fsSLI --retry 4 --retry-all-errors -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest") || return 1
+    echo "${url##*/}"
+}
+
+# --------------------------------------------------------------------------------------------
+# Fallbacks: release binaries for tools the distro lacks or ships too old
+# --------------------------------------------------------------------------------------------
+ensure_nvim() {
+    tool_ok nvim 0.12 && return 0
+    if [ "$MUSL" = 1 ] || [ -z "$ARCH_NVIM" ]; then
+        fail "nvim >= 0.12 not available from apk; use the edge/community repo (see dotfiles-doctor)"
+        return 0
+    fi
+    say "nvim < 0.12 or missing: installing the release tarball into /opt/nvim"
+    tmpdir
+    fetch "$TMP/nvim.tar.gz" "https://github.com/neovim/neovim/releases/latest/download/nvim-linux-$ARCH_NVIM.tar.gz" || { fail "nvim download"; return 0; }
+    as_root rm -rf /opt/nvim
+    as_root mkdir -p /opt/nvim
+    as_root tar -xzf "$TMP/nvim.tar.gz" -C /opt/nvim --strip-components=1
+    as_root ln -sf /opt/nvim/bin/nvim /usr/local/bin/nvim
+}
+
+ensure_tree_sitter() {
+    tool_ok tree-sitter 0.25 && return 0
+    if [ "$MUSL" = 1 ] || [ -z "$ARCH_TS" ]; then
+        fail "tree-sitter >= 0.25 not available (the release binaries are glibc-only)"
+        return 0
+    fi
+    say "tree-sitter < 0.25 or missing: installing the release binary"
+    tmpdir
+    fetch "$TMP/ts.gz" "https://github.com/tree-sitter/tree-sitter/releases/latest/download/tree-sitter-linux-$ARCH_TS.gz" || { fail "tree-sitter download"; return 0; }
+    run gzip -df "$TMP/ts.gz"
+    as_root install -m 0755 "$TMP/ts" /usr/local/bin/tree-sitter
+}
+
+# ensure_go_release REPO BINARY MIN: jesseduffield-style <bin>_<ver>_Linux_<arch>.tar.gz (static, musl-safe)
+ensure_go_release() {
+    local repo=$1 bin=$2 min=$3 tag
+    tool_ok "$bin" "$min" && return 0
+    [ -n "$ARCH_GO" ] || { fail "$bin: unsupported architecture $(uname -m)"; return 0; }
+    if [ "$min" = - ]; then say "$bin missing: installing the release binary"
+    else say "$bin missing or older than $min: installing the release binary"; fi
+    tag=$(gh_latest_tag "$repo") || { fail "$bin: could not resolve the latest release"; return 0; }
+    tmpdir
+    fetch "$TMP/$bin.tar.gz" "https://github.com/$repo/releases/download/$tag/${bin}_${tag#v}_Linux_${ARCH_GO}.tar.gz" || { fail "$bin download"; return 0; }
+    run tar -xzf "$TMP/$bin.tar.gz" -C "$TMP" "$bin"
+    as_root install -m 0755 "$TMP/$bin" "/usr/local/bin/$bin"
+}
+
+# go-sqlcmd. The repo's sql/bin/sqlcmd shim doesn't count (it only dispatches to a real one).
+ensure_sqlcmd() {
+    local p
+    p=$(command -v sqlcmd 2>/dev/null || true)
+    if [ -n "$p" ] && [[ "$(readlink -f "$p")" != */sql/bin/sqlcmd ]]; then return 0; fi
+    [ -n "$ARCH_SQL" ] || { fail "sqlcmd: unsupported architecture $(uname -m)"; return 0; }
+    say "go-sqlcmd missing: installing the release binary"
+    tmpdir
+    fetch "$TMP/sqlcmd.tar.bz2" "https://github.com/microsoft/go-sqlcmd/releases/latest/download/sqlcmd-linux-$ARCH_SQL.tar.bz2" || { fail "sqlcmd download"; return 0; }
+    run tar -xjf "$TMP/sqlcmd.tar.bz2" -C "$TMP" sqlcmd
+    as_root install -m 0755 "$TMP/sqlcmd" /usr/local/bin/sqlcmd
+}
+
+# --------------------------------------------------------------------------------------------
+# system
+# --------------------------------------------------------------------------------------------
+do_system() {
+    local g alt a pick
+    local -a cands
+    local -a pkgs=() missing=()
+    say "system: $FAMILY family, groups: ${SELECTED[*]}"
+    if [ "$(id -u)" != 0 ] && ! have sudo && [ "$DRY" = 0 ]; then
+        echo "dotfiles-deps: system needs root or sudo" >&2
+        exit 1
+    fi
+    pkg_refresh
+
+    for g in "${SELECTED[@]}"; do
+        for alt in ${PKGS[$g.$FAMILY]:-}; do
+            pick=""
+            IFS='|' read -r -a cands <<<"$alt"
+            for a in "${cands[@]}"; do
+                if pkg_available "$a"; then pick=$a; break; fi
+            done
+            if [ -n "$pick" ]; then pkgs+=("$pick"); else missing+=("$alt"); fi
+        done
+    done
+    # nvim on ubuntu: apt's only if it is >= 0.12 (otherwise the tarball, no second nvim)
+    if want core && [ "$FAMILY" = ubuntu ]; then
+        local cand
+        cand=$(apt-cache policy neovim 2>/dev/null | awk '/Candidate:/ {print $2}' | sed 's/^[0-9]*://')
+        if [ -n "$cand" ] && [ "$cand" != "(none)" ] && ver_ge "$(echo "$cand" | first_version)" 0.12; then
+            pkgs+=(neovim)
+        fi
+    fi
+    [ ${#missing[@]} -eq 0 ] || say "not in this release's repos (fallbacks below where available): ${missing[*]}"
+    pkg_install "${pkgs[@]}" || fail "package install"
+
+    if [ "$DRY" = 1 ]; then
+        say "dry run: release-binary fallbacks run only for tools still missing after the package step"
+    fi
+    if want core; then ensure_nvim; fi
+    if want editor; then ensure_tree_sitter; fi
+    if want git; then
+        ensure_go_release jesseduffield/lazygit lazygit 0.43
+        [ "$DRY" = 1 ] || have delta || fail "delta not packaged here: see dotfiles-doctor for a release .deb/binary"
+    fi
+    if want containers; then ensure_go_release jesseduffield/lazydocker lazydocker -; fi
+    if want sql; then ensure_sqlcmd; fi
+}
+
+# --------------------------------------------------------------------------------------------
+# user
+# --------------------------------------------------------------------------------------------
+do_user() {
+    say "user: groups: ${SELECTED[*]}"
+    if [ "$(id -u)" = 0 ] && [ "${DOTFILES_DEPS_ALLOW_ROOT:-0}" != 1 ]; then
+        echo "dotfiles-deps: run 'user' as the account that uses the dotfiles, not root" \
+            "(DOTFILES_DEPS_ALLOW_ROOT=1 to override)" >&2
+        exit 1
+    fi
+
+    if want python; then
+        local venv="$HOME/.virtualenvs/debugpy"
+        if [ -x "$venv/bin/python" ] && (cd / && "$venv/bin/python" -B -c 'import debugpy' 2>/dev/null); then
+            say "debugpy: present in $venv"
+        else
+            run python3 -m venv "$venv" || fail "python3 -m venv"
+            run "$venv/bin/pip" install --quiet debugpy || fail "pip install debugpy"
+        fi
+    fi
+
+    if want agents; then
+        if have claude || [ -x "$HOME/.local/bin/claude" ]; then
+            say "claude: present"
+        else
+            # Alpine: the installer's musl build uses the system ripgrep
+            [ "$MUSL" = 1 ] && export USE_BUILTIN_RIPGREP=0
+            if [ "$DRY" = 1 ]; then
+                printf '+ %s\n' "curl -fsSL https://claude.ai/install.sh | bash"
+            else
+                curl -fsSL https://claude.ai/install.sh | bash || fail "claude install"
+            fi
+        fi
+    fi
+
+    if want editor; then
+        local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/nvim"
+        if [ ! -e "$cfg/init.lua" ]; then
+            fail "nvim: $cfg/init.lua missing: run ./install.sh install first"
+        elif ! have nvim; then
+            fail "nvim: not on PATH: run 'dotfiles-deps system' first"
+        else
+            # restore = the commits in nvim/lazy-lock.json (sync would update past them)
+            # g:myconfig_bootstrap: no async parser install at startup (it would race the one below)
+            run nvim --headless --cmd "let g:myconfig_bootstrap = 1" "+Lazy! restore" +qa || fail "nvim: Lazy restore"
+            run nvim --headless --cmd "let g:myconfig_bootstrap = 1" \
+                -c "lua require('myconfig.bootstrap').run({ 'js-debug-adapter' })" \
+                || fail "nvim: treesitter parsers / Mason packages (output above)"
+        fi
+    fi
+}
+
+# --------------------------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------------------------
+if [ "$FAMILY" = unknown ] && [ "$MODE" != user ]; then
+    echo "dotfiles-deps: unsupported distro (${OS_ID:-no /etc/os-release}); supported: fedora, ubuntu/debian, arch/manjaro, alpine" >&2
+    exit 2
+fi
+
+case "$MODE" in
+    system) do_system ;;
+    user) do_user ;;
+    all) do_system; do_user ;;
+esac
+
+if [ ${#FAILED[@]} -gt 0 ]; then
+    echo
+    say "finished with ${#FAILED[@]} problem(s):"
+    printf '  - %s\n' "${FAILED[@]}"
+    exit 1
+fi
+say "done. Check with: dotfiles-doctor"

@@ -1,25 +1,25 @@
 FROM alpine:latest
 
-# INSTALL NEOVIM, GIT, NODEJS, NPM, AND BASH (removing .NET for now)
-RUN apk add --no-cache neovim git curl nodejs npm icu-libs bash dcron
+# UTF-8 locale: tmux draws ASCII borders and mangles nvim's glyphs without one.
+ENV LANG=C.UTF-8
 
-# Set npm global prefix for root and add to PATH
-ENV NPM_CONFIG_PREFIX=/root/.npm-global
-ENV PATH="/root/.npm-global/bin:/usr/local/bin:$PATH"
+# Bootstrap: bash (the deps script and the dotfiles need it), sudo, cron.
+RUN apk add --no-cache bash sudo dcron
 
-# Create a user for testing
-RUN adduser -D -s /bin/bash testuser
-WORKDIR /home/testuser
+# Workflow dependencies (tmux, nvim, fzf, ripgrep, treesitter/Mason build tools, lazygit, ...).
+# Only the script is copied here, so editing the rest of the repo keeps this layer cached.
+COPY bin/dotfiles-deps /tmp/dotfiles-deps
+RUN /tmp/dotfiles-deps system && rm /tmp/dotfiles-deps
 
-# Copy dotfiles repo into container (as root)
+# Create a user for testing; allow it to use the package manager only.
+RUN adduser -D -s /bin/bash testuser && \
+    echo 'testuser ALL=(ALL) NOPASSWD: /sbin/apk' > /etc/sudoers.d/testuser && \
+    chmod 440 /etc/sudoers.d/testuser
+
+# Copy dotfiles repo into container and fix ownership (as root)
 COPY . /home/testuser/dotfiles
-WORKDIR /home/testuser/dotfiles
-
-# Make install.sh executable (as root)
-RUN chmod +x install.sh
-
-# Change ownership to testuser
-RUN chown -R testuser:testuser /home/testuser
+RUN chmod +x /home/testuser/dotfiles/install.sh && \
+    chown -R testuser:testuser /home/testuser
 
 # Set up cron permissions and directories (must be done as root)
 RUN chmod u+s /usr/bin/crontab && \
@@ -28,30 +28,22 @@ RUN chmod u+s /usr/bin/crontab && \
     touch /var/log/cron.log && \
     chmod 644 /var/log/cron.log
 
-# Switch to testuser
 USER testuser
 WORKDIR /home/testuser/dotfiles
 
-# Run install script (but skip cron for now)
-RUN sed 's/crontab.*cronfile/# &/' install.sh > install_no_cron.sh && \
-    chmod +x install_no_cron.sh && \
-    ./install_no_cron.sh install
+# Run install script (dcron's crontab needs root here, so cron is set up below instead)
+RUN sed 's/crontab.*cronfile/# &/' install.sh > /tmp/install_no_cron.sh && \
+    bash /tmp/install_no_cron.sh install && \
+    rm /tmp/install_no_cron.sh
 
-# Switch back to root to set up cron and sudo
 USER root
-RUN crontab -u testuser /home/testuser/dotfiles/cron/cronfile && \
-    apk add --no-cache sudo && \
-    echo 'testuser ALL=(ALL) NOPASSWD: /sbin/apk' > /etc/sudoers.d/testuser && \
-    chmod 440 /etc/sudoers.d/testuser
+RUN crontab -u testuser /home/testuser/dotfiles/cron/cronfile
 
-# Switch back to testuser  
 USER testuser
 WORKDIR /home/testuser/dotfiles
 
-# Verify cron setup worked
-RUN crontab -l || echo "No crontab found"
-
-RUN nvim --headless "+Lazy! sync" +qa
+# Per-user setup: debugpy venv, Claude Code, nvim plugins (lazy-lock.json), parsers, Mason packages.
+RUN ./bin/dotfiles-deps user
 
 # Start bash by default
 CMD ["bash"]

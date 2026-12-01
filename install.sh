@@ -127,7 +127,8 @@ case "$1" in
             manjaro) setup_manjaro ;;
             *) echo "No specific setup for $distro" ;;
         esac
-        echo "Run 'dotfiles-doctor' (or ./install.sh doctor) to check required tools."
+        echo "Run './install.sh deps' to install the workflow's tools (--dry-run to preview),"
+        echo "then 'dotfiles-doctor' (or ./install.sh doctor) to check them."
         ;;
     cleanup)
         do_cleanup
@@ -135,8 +136,11 @@ case "$1" in
     doctor)
         exec "$PWD/bin/dotfiles-doctor" "${@:2}"
         ;;
+    deps)
+        exec "$PWD/bin/dotfiles-deps" "${@:2}"
+        ;;
     *)
-        echo "Usage: $0 {install|cleanup|doctor}"
+        echo "Usage: $0 {install|cleanup|doctor|deps}"
         exit 1
         ;;
 esac

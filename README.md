@@ -38,6 +38,7 @@ summarises and ends every section with **Details:** pointing at them.
 ```sh
 git clone <this repo> ~/Documents/repos/DotFiles && cd ~/Documents/repos/DotFiles
 ./install.sh install      # run from the repo root: it links $PWD/...
+./install.sh deps         # install the tools (sudo for packages); --dry-run to preview
 dotfiles-doctor           # or ./install.sh doctor; --all-hints for every distro
 dev                       # fzf picker over your git repos, or: dev ~/path/to/repo
 ```
@@ -48,6 +49,15 @@ skills/agents, installs the crontab and creates the untracked `*_private` rc fil
 (`bash/.bashrc_private`, ...) for machine-local settings. `./install.sh cleanup` removes the links.
 Run `install` again whenever new scripts appear in `bin/`.
 
+`./install.sh deps` (= `dotfiles-deps [system|user|all] [--groups core,editor,git,python,sql,containers,agents]
+[--dry-run]`) installs the workflow's tools on fedora, ubuntu/debian, arch/manjaro and alpine: distro
+packages (`system`, via sudo), GitHub release binaries where a distro lacks a tool or ships it too old
+(nvim, tree-sitter, lazygit, lazydocker, go-sqlcmd), then per user (`user`, no sudo) the debugpy venv,
+Claude Code, the plugins pinned in `nvim/lazy-lock.json`, the treesitter parsers and the Mason packages
+(waits for them, `nvim/lua/myconfig/bootstrap.lua`). .NET, Chrome and Codex stay manual (doctor hints).
+The `Dockerfile.*` images use it, so `bin/ephemeral-env.sh <distro>` starts a complete workspace
+(container tools inside it have no engine: the host's docker socket isn't mounted).
+
 `dotfiles-doctor` is read-only (never installs or starts anything). Exit 1 only when a **required**
 tool (git, tmux >= 3.3, nvim >= 0.12, fzf, ripgrep) is missing or too old; optional tools are
 grouped by workflow, each MISS with an install hint for your distro (and WSL notes on WSL).
@@ -56,7 +66,8 @@ grouped by workflow, each MISS with an install hint for your distro (and WSL not
 
 - [ ] `./install.sh install`, then open a new shell (`~/.bin` and `~/.dotnet/tools` go on PATH; zsh
       sources the bashrc).
-- [ ] `dotfiles-doctor`: install the Core tools plus whatever the workflows you use need.
+- [ ] `./install.sh deps` (or `--groups core,editor,...` for a subset), then `dotfiles-doctor`; install
+      whatever else the workflows you use need.
 - [ ] tmux: in an already running server `tmux source ~/.tmux.conf` once (after that `prefix r`).
 - [ ] nvim: `:Lazy sync` (or `:Lazy restore` to pin `nvim/lazy-lock.json`); Mason installs ts_ls,
       html, lua_ls and pyright; nvim-treesitter builds parsers (needs the tree-sitter CLI >= 0.25 and
@@ -419,7 +430,7 @@ Where to set things: shell rc / `~/.bashrc_private` for shells; `set-environment
 | Path | What |
 |---|---|
 | `install.sh` | `install` / `cleanup` / `doctor` |
-| `bin/` | `dev*`, `tmux-popup`, `dotfiles-doctor` (+ older helpers: `Curl2*`, `*2bib`, `archive-folder*`, `md2x.sh`, `ephemeral-env.sh`); all linked into `~/.bin` |
+| `bin/` | `dev*`, `tmux-popup`, `dotfiles-doctor`, `dotfiles-deps` (+ older helpers: `Curl2*`, `*2bib`, `archive-folder*`, `md2x.sh`, `ephemeral-env.sh`); all linked into `~/.bin` |
 | `lib/dev-container.sh` | shared helpers of the container wrappers (sourced, not linked) |
 | `tmux/tmux.conf` | tmux config |
 | `nvim/` | nvim config: `init.lua`, `lua/myconfig/*.lua` (modules), `lua/myconfig/plugins/<area>.lua` (lazy.nvim specs, auto-imported), `examples/` (launch.json), `lazy-lock.json` |
@@ -429,7 +440,7 @@ Where to set things: shell rc / `~/.bashrc_private` for shells; `set-environment
 | `bash/`, `zsh/`, `cron/` | shell rc files, crontab |
 | `claude/` | Claude Code skills, agents, ticket scripts |
 | `docs/` | `cheatsheet.md`, `check-cheatsheet`, `workflow.html` (illustrated guide) |
-| `Dockerfile.*` | distro images (alpine, fedora, manjaro, ubuntu) |
+| `Dockerfile.*` | distro images (alpine, fedora, manjaro, ubuntu) for `bin/ephemeral-env.sh`; deps via `bin/dotfiles-deps` |
 
 ## Extending
 

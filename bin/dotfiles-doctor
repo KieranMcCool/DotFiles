@@ -9,6 +9,8 @@
 # Exit: 0 all required tools OK (optional misses are only warnings), 1 a required tool is missing or
 #       too old, 2 usage error.
 #
+# To install the tools: bin/dotfiles-deps (./install.sh deps).
+#
 # Read-only guarantee: this never installs, writes, starts or enables anything (no sudo, no package
 # managers). The only commands it runs are `command -v`, `<tool> --version`/`tmux -V`, `docker info`,
 # `dotnet tool list -g`, `dncdbg --version`, `python -B -c 'import debugpy'`, `systemctl --user is-enabled|is-active`
@@ -54,6 +56,8 @@ TOOLS=(
     "nvim|required|Core|0.12|editor"
     "fzf|required|Core|-|fuzzy picker (dev launcher, popups)"
     "rg|required|Core|-|ripgrep (telescope live grep)"
+    "ps|optional|System|-|procps ps (tmux C-h/j/k/l nvim detection uses ps -t)"
+    "unzip|optional|System|-|unzip (Mason unpacks LSP servers)"
     "tree-sitter|optional|Editor (#2)|0.25|tree-sitter CLI (nvim-treesitter builds parsers)"
     "cc|optional|Editor (#2)|-|C compiler (nvim-treesitter builds parsers)"
     "fd|optional|Editor (#2)|-|fast file finder (telescope find_files)"
@@ -113,6 +117,16 @@ HINT[rg.fedora]="sudo dnf install ripgrep"
 HINT[rg.ubuntu]="sudo apt install ripgrep"
 HINT[rg.arch]="sudo pacman -S ripgrep"
 HINT[rg.alpine]="sudo apk add ripgrep"
+
+HINT[ps.fedora]="sudo dnf install procps-ng"
+HINT[ps.ubuntu]="sudo apt install procps"
+HINT[ps.arch]="sudo pacman -S procps-ng"
+HINT[ps.alpine]="sudo apk add procps   (busybox ps has no -t)"
+
+HINT[unzip.fedora]="sudo dnf install unzip"
+HINT[unzip.ubuntu]="sudo apt install unzip"
+HINT[unzip.arch]="sudo pacman -S unzip"
+HINT[unzip.alpine]="sudo apk add unzip"
 
 HINT[tree-sitter.fedora]="sudo dnf install tree-sitter-cli"
 HINT[tree-sitter.ubuntu]="apt's tree-sitter-cli is older than 0.25: npm install -g tree-sitter-cli, or
@@ -370,6 +384,23 @@ detect_fd() {
         return 0
     done
     return 1
+}
+
+# tmux.conf's is_vim runs `ps -o state= -o comm= -t <tty>`: busybox ps (Alpine) has no -t.
+detect_ps() {
+    local out
+    FOUND_PATH=$(command -v ps 2>/dev/null) || return 1
+    out=$(probe ps --version 2>&1)
+    FOUND_VER=$(echo "$out" | first_version)
+    echo "$out" | grep -qi procps \
+        || FOUND_PROBLEM="not procps (busybox?): ps -t is unsupported, tmux C-h/j/k/l won't see nvim"
+    return 0
+}
+
+detect_unzip() {
+    FOUND_PATH=$(command -v unzip 2>/dev/null) || return 1
+    FOUND_VER=$(probe unzip -v 2>&1 | first_version)
+    return 0
 }
 
 detect_docker() {
@@ -1026,6 +1057,7 @@ else
 fi
 if [ "$ALL_HINTS" = 0 ] && { [ ${#FAILED[@]} -gt 0 ] || [ $OPT_MISSING -gt 0 ]; }; then
     echo "${C_DIM}(run with --all-hints for every distro family and WSL notes)${C_OFF}"
+    echo "${C_DIM}(install them all: dotfiles-deps, or ./install.sh deps; --dry-run to preview)${C_OFF}"
 fi
 
 [ ${#FAILED[@]} -eq 0 ]

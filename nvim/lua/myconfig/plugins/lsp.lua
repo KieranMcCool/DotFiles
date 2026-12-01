@@ -7,11 +7,14 @@ return {
   {
     "mason-org/mason-lspconfig.nvim",
     dependencies = { "mason-org/mason.nvim" },
-    opts = {
-      ensure_installed = require("myconfig.lsp").servers,
-      -- Servers are enabled explicitly in myconfig.lsp (single source of truth).
-      automatic_enable = false,
-    },
+    -- A function so the PATH check in mason_servers() runs after mason.nvim added its bin dir.
+    opts = function()
+      return {
+        ensure_installed = require("myconfig.lsp").mason_servers(),
+        -- Servers are enabled explicitly in myconfig.lsp (single source of truth).
+        automatic_enable = false,
+      }
+    end,
   },
 
   {

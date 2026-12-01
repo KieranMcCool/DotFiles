@@ -8,6 +8,23 @@ local M = {}
 -- of sql-language-server 1.7.1 (latest) crashes, and its default lint rules flood T-SQL.
 M.servers = { "ts_ls", "html", "lua_ls", "pyright" }
 
+-- Each server's executable. A server the system already provides (outside Mason) is not
+-- installed by Mason: e.g. Alpine's `apk add lua-language-server`, as Mason's build is glibc-only.
+M.cmds = {
+  ts_ls = "typescript-language-server",
+  html = "vscode-html-language-server",
+  lua_ls = "lua-language-server",
+  pyright = "pyright-langserver",
+}
+
+-- The servers Mason should install (mason-lspconfig ensure_installed, myconfig.bootstrap).
+function M.mason_servers()
+  return vim.tbl_filter(function(server)
+    local path = M.cmds[server] and vim.fn.exepath(M.cmds[server]) or ""
+    return path == "" or path:find("/mason/", 1, true) ~= nil
+  end, M.servers)
+end
+
 function M.setup()
   vim.lsp.config("*", {
     capabilities = require("cmp_nvim_lsp").default_capabilities(),
