@@ -1,6 +1,7 @@
 bash/.bash_aliases_private
 bash/.bashrc_private
 zsh/.zshrc_private
-claude/skills/synced/*
+claude/skills/synced/
+claude/skills/.trash/
 lazydocker/*/development.log
 sql/connections_private.lua

@@ -23,6 +23,34 @@ ensure_owned_dir() {
     fi
 }
 
+# Older installs linked ~/.claude/{skills,agents} wholesale to the repo, so anything written
+# there (Claude's synced skills, .trash) landed in the working tree and per-item links were
+# created inside the repo's own skill folders. Turn such a link back into a real directory,
+# moving the gitignored, machine-local entries out of the repo and into it.
+# Usage: unlink_repo_dir <repo-relative dir, e.g. claude/skills>
+unlink_repo_dir() {
+    local rel="$1" home_dir="$HOME/.$(basename "$(dirname "$1")")/$(basename "$1")"
+    local repo_dir="$PWD/$rel" e name
+    [ -L "$home_dir" ] || return 0
+    [ "$(readlink -f "$home_dir")" = "$(readlink -f "$repo_dir")" ] || return 0
+    echo "Replacing $home_dir (a link to the repo) with a real directory..."
+    rm "$home_dir"
+    mkdir -p "$home_dir"
+    for e in "$repo_dir"/* "$repo_dir"/.[!.]*; do
+        [ -e "$e" ] || [ -L "$e" ] || continue
+        name="$(basename "$e")"
+        # Stray self-links (repo/claude/skills/foo/foo) made through the old layout.
+        if [ -L "$e/$name" ] && [ "$(readlink "$e/$name")" = "$e" ]; then
+            rm "$e/$name"
+        fi
+        if git -C "$PWD" check-ignore -q "$rel/$name/" 2>/dev/null \
+            || git -C "$PWD" check-ignore -q "$rel/$name" 2>/dev/null; then
+            echo "  moving local $name out of the repo"
+            mv "$e" "$home_dir/$name"
+        fi
+    done
+}
+
 # Symlink function
 do_symlinks() {
     echo "Symlinking config files..."
@@ -54,6 +82,8 @@ do_symlinks() {
         ln -sf "$f" "$HOME/.bin/$(basename "$f")"
     done
     ensure_owned_dir "$HOME/.claude"
+    unlink_repo_dir claude/skills
+    unlink_repo_dir claude/agents
     ensure_owned_dir "$HOME/.claude/skills"
     ensure_owned_dir "$HOME/.claude/agents"
     ln -sfn "$PWD/claude/scripts" "$HOME/.claude/scripts"
