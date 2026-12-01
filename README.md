@@ -55,8 +55,9 @@ packages (`system`, via sudo), GitHub release binaries where a distro lacks a to
 (nvim, tree-sitter, lazygit, lazydocker, go-sqlcmd), then per user (`user`, no sudo) the debugpy venv,
 Claude Code, the plugins pinned in `nvim/lazy-lock.json`, the treesitter parsers and the Mason packages
 (waits for them, `nvim/lua/myconfig/bootstrap.lua`). .NET, Chrome and Codex stay manual (doctor hints).
-The `Dockerfile.*` images use it, so `bin/ephemeral-env.sh <distro>` starts a complete workspace
-(container tools inside it have no engine: the host's docker socket isn't mounted).
+The `Dockerfile.*` images use it, so `bin/ephemeral-env.sh <distro>` starts a complete workspace on
+docker or podman (picked like `dev-lazydocker`; `DEV_CONTAINER_ENGINE=docker|podman` forces one).
+Container tools inside it have no engine: the host's engine socket isn't mounted.
 
 `dotfiles-doctor` is read-only (never installs or starts anything). Exit 1 only when a **required**
 tool (git, tmux >= 3.3, nvim >= 0.12, fzf, ripgrep) is missing or too old; optional tools are
@@ -440,7 +441,7 @@ Where to set things: shell rc / `~/.bashrc_private` for shells; `set-environment
 | `bash/`, `zsh/`, `cron/` | shell rc files, crontab |
 | `claude/` | Claude Code skills, agents, ticket scripts |
 | `docs/` | `cheatsheet.md`, `check-cheatsheet`, `workflow.html` (illustrated guide) |
-| `Dockerfile.*` | distro images (alpine, fedora, manjaro, ubuntu) for `bin/ephemeral-env.sh`; deps via `bin/dotfiles-deps` |
+| `Dockerfile.*` | distro images (alpine, fedora, manjaro, ubuntu) for `bin/ephemeral-env.sh` (docker or podman); deps via `bin/dotfiles-deps` |
 
 ## Extending
 

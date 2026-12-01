@@ -1,4 +1,4 @@
-FROM manjarolinux/base:latest
+FROM docker.io/manjarolinux/base:latest
 
 # UTF-8 locale: tmux draws ASCII borders and mangles nvim's glyphs without one.
 ENV LANG=C.UTF-8

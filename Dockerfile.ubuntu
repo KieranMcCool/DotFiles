@@ -1,4 +1,4 @@
-FROM ubuntu:latest
+FROM docker.io/library/ubuntu:latest
 
 # UTF-8 locale: tmux draws ASCII borders and mangles nvim's glyphs without one.
 ENV LANG=C.UTF-8
@@ -13,8 +13,10 @@ RUN apt-get update && \
 COPY bin/dotfiles-deps /tmp/dotfiles-deps
 RUN /tmp/dotfiles-deps system && rm /tmp/dotfiles-deps && rm -rf /var/lib/apt/lists/*
 
-# Create a user for testing; allow it to use the package manager only.
-RUN useradd -ms /bin/bash testuser && \
+# Create a user for testing; allow it to use the package manager only. The image's own 'ubuntu'
+# user is removed first so testuser gets uid 1000 (like the other distros, and the usual host uid).
+RUN (userdel -r ubuntu 2>/dev/null || true) && \
+    useradd -ms /bin/bash testuser && \
     echo 'testuser ALL=(ALL) NOPASSWD: /usr/bin/apt-get, /usr/bin/apt' > /etc/sudoers.d/testuser && \
     chmod 440 /etc/sudoers.d/testuser
 

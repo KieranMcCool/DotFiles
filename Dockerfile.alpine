@@ -1,4 +1,4 @@
-FROM alpine:latest
+FROM docker.io/library/alpine:latest
 
 # UTF-8 locale: tmux draws ASCII borders and mangles nvim's glyphs without one.
 ENV LANG=C.UTF-8
