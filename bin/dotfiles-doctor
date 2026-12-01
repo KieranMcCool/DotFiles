@@ -78,7 +78,8 @@ TOOLS=(
     "node|optional|JS / tooling (#15)|-|Mason LSPs, vscode-js-debug"
     "js-debug|optional|JS / tooling (#15)|-|vscode-js-debug adapter"
     "chrome|optional|JS / tooling (#15)|-|browser for pwa-chrome (js-debug)"
-    "claude|optional|Agent (#14)|-|Claude Code CLI"
+    "claude|optional|Agent (#14/#21)|-|Claude Code CLI"
+    "codex|optional|Agent (#14/#21)|-|OpenAI Codex CLI (DEV_AGENT_CMD=codex dev)"
 )
 
 # --------------------------------------------------------------------------------------------
@@ -251,6 +252,9 @@ HINT[claude.any]="curl -fsSL https://claude.ai/install.sh | bash"
 HINT[claude.alpine]="sudo apk add libgcc libstdc++ ripgrep, then curl -fsSL https://claude.ai/install.sh | bash
 (set USE_BUILTIN_RIPGREP=0)"
 WSL_NOTE[claude]="install inside WSL, not via the Windows npm that is on PATH"
+
+HINT[codex.any]="npm install -g @openai/codex   (needs node/npm; or a release binary from https://github.com/openai/codex/releases)"
+WSL_NOTE[codex]="install inside WSL (the distro's npm), not via the Windows npm that is on PATH"
 
 WSL_GENERAL="install every tool inside the WSL distro, not on Windows (Windows binaries leak in via /mnt/c on PATH)
 enable systemd for podman.socket: [boot] systemd=true in /etc/wsl.conf, then 'wsl --shutdown'

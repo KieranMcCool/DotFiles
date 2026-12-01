@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# check-cheatsheet: diff the keys in docs/cheatsheet.md against the sources (read-only).
+#
+# Usage: docs/check-cheatsheet [--quiet]      (run from anywhere; exit 0 = in sync)
+#
+# Reports
+#   (a) keys bound in the sources but missing from the cheatsheet:
+#       tmux: every `bind` in tmux/tmux.conf of the prefix table ("prefix KEY") and the root
+#       table (`bind -n KEY` / `-T root`: "KEY"); copy-mode-vi and off tables are prose there.
+#       nvim: every quoted lhs literal under nvim/lua that starts with <leader>, <C-..>, <S-..>,
+#       <F..> or is <Tab>/<S-Tab>.
+#   (b) cheatsheet `spans` that look like keys (prefix X, <leader>X, <C-..>, <S-..>, <F..>) but are
+#       bound nowhere in the sources.
+# The cheatsheet must write one backtick span per key (`prefix h` `prefix j`, not `prefix h/j`);
+# a `|` inside a table cell is written `\|`.
+#
+# Limits: literal lhs only. Keys built at runtime, plugin defaults (nvim-tree, lazygit, diffview,
+# easy-dotnet's runner window) and nvim/tmux defaults are not checked (see ALLOW_DOC); key
+# descriptions are not compared. Not wired into any hook: run it after changing keys.
+#
+# Exit: 0 in sync, 1 differences found, 2 usage error.
+set -euo pipefail
+
+QUIET=0
+case "${1:-}" in
+    --quiet) QUIET=1 ;;
+    "") ;;
+    *) echo "usage: ${0##*/} [--quiet]" >&2; exit 2 ;;
+esac
+
+SELF=$(readlink -f "$0")
+REPO=${SELF%/*/*}
+SHEET=$REPO/docs/cheatsheet.md
+
+# Source keys that need no cheatsheet span: aliases of documented keys (tmux sends Shift-F5 as
+# F17, Ctrl-Shift-F5 as F41, Shift-F11 as F23) and the remote-send prefix (not a mapping).
+ALLOW_SRC=('<F17>' '<F41>' '<F23>' '<C-\><C-n>')
+# Key-like cheatsheet spans that are defaults (tmux, nvim) or plugin keys, not in the sources.
+ALLOW_DOC=('prefix 1' 'prefix 2' 'prefix ?' 'prefix :' 'prefix "' 'prefix %' '<C-s>' '<C-r>' '<C-c>')
+
+in_list() { # needle list...
+    local n=$1 x
+    shift
+    for x in "$@"; do [ "$x" = "$n" ] && return 0; done
+    return 1
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# --- tmux: bind [-flags [value]] KEY ... ; -N/-T take a value; -n = root table ---------------
+awk '
+/^[ \t]*(bind|bind-key)[ \t]/ {
+    line = $0
+    gsub(/-N "[^"]*"/, "", line)          # the note (may contain spaces)
+    n = split(line, w, /[ \t]+/)
+    i = (w[1] == "") ? 3 : 2               # skip leading blank + bind
+    table = "prefix"
+    while (i <= n && w[i] ~ /^-[A-Za-z]+$/) {
+        if (w[i] == "-n") table = "root"
+        else if (w[i] == "-T") { table = w[i + 1]; i++ }
+        i++
+    }
+    if (table == "prefix") print "prefix " w[i]
+    else if (table == "root") print w[i]
+}' "$REPO/tmux/tmux.conf" | sort -u >"$tmp/tmux"
+
+# --- nvim lhs literals ----------------------------------------------------------------------
+grep -rohE '"<(leader|localleader)>[^"]*"|"<[SC]-[^"]*>"|"<F[0-9]+>"|"<S?-?Tab>"' "$REPO/nvim/lua" \
+    | sed -e 's/^"//' -e 's/"$//' -e 's/\\\\/\\/g' | sort -u >"$tmp/nvim"
+
+# --- cheatsheet spans -----------------------------------------------------------------------
+# shellcheck disable=SC2016  # literal backticks
+grep -oE '`[^`]+`' "$SHEET" | sed -e 's/^`//' -e 's/`$//' -e 's/\\|/|/g' | sort -u >"$tmp/doc"
+
+missing=() stale=()
+while IFS= read -r k; do
+    in_list "$k" "${ALLOW_SRC[@]}" && continue
+    grep -qxF -- "$k" "$tmp/doc" || missing+=("$k")
+done < <(cat "$tmp/tmux" "$tmp/nvim")
+
+while IFS= read -r s; do
+    [[ "$s" =~ ^prefix\ .+$ || "$s" =~ ^\<leader\>. || "$s" =~ ^\<[SC]-.+\>$ || "$s" =~ ^\<F[0-9]+\>$ ]] || continue
+    in_list "$s" "${ALLOW_DOC[@]}" && continue
+    grep -qxF -- "$s" "$tmp/tmux" || grep -qxF -- "$s" "$tmp/nvim" || stale+=("$s")
+done <"$tmp/doc"
+
+if [ "$QUIET" = 0 ]; then
+    echo "sources: $(wc -l <"$tmp/tmux") tmux keys, $(wc -l <"$tmp/nvim") nvim keys; cheatsheet: $(wc -l <"$tmp/doc") spans"
+fi
+for k in "${missing[@]}"; do echo "missing from cheatsheet: $k"; done
+for s in "${stale[@]}"; do echo "in cheatsheet, bound nowhere: $s"; done
+if [ ${#missing[@]} -eq 0 ] && [ ${#stale[@]} -eq 0 ]; then
+    [ "$QUIET" = 1 ] || echo "OK: cheatsheet matches the sources"
+    exit 0
+fi
+exit 1

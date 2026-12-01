@@ -1,12 +1,16 @@
 -- Global keymaps. LSP maps are buffer-local (see myconfig.lsp).
--- Reserved for later tickets, do not map here: F12 (tmux nested toggle), <C-h>/<C-j>/<C-k>/<C-l>
+-- Reserved, do not map here: F12 (tmux nested toggle), <C-h>/<C-j>/<C-k>/<C-l>
 -- (vim-tmux-navigator, plugins/navigator.lua) and <C-\> (remote-send prefix).
 -- Git diff keys (<leader>gd/gq/gh/gH, diffview) are defined in plugins/git.lua.
 -- Debugger keys (F5, F6, F9-F11 and their Shift/Ctrl forms, <leader>d...) are defined in
 -- myconfig/dap.lua.
--- .NET keys (<leader>n...) are defined in myconfig/dotnet.lua.
+-- .NET keys (<leader>n...) are defined in myconfig/dotnet.lua (<leader>nc: myconfig/dotnet_container.lua).
 -- Agent bridge keys (<leader>a...: as/ab/af/aa/ad) are defined in plugins/claude.lua; as/ab
 -- route to Codex via myconfig/agent_paste.lua.
+-- Python test/file debug keys (<leader>dn/dN/df, python buffers) are in myconfig/dap_python.lua,
+-- SQL buffer keys (<leader>qr/qp/qc) in myconfig/sql.lua, LSP keys in myconfig/lsp.lua.
+-- Help: <leader>? opens docs/cheatsheet.md (every custom key, tmux + nvim; keep it in sync,
+-- docs/check-cheatsheet diffs it against the sources); <leader>fk searches every mapped key.
 local map = vim.keymap.set
 
 local function opts(desc)
@@ -41,6 +45,19 @@ map("n", "<leader>ff", "<cmd>Telescope find_files<CR>", opts("Find files"))
 map("n", "<leader>fg", "<cmd>Telescope live_grep<CR>", opts("Live grep"))
 map("n", "<leader>fb", "<cmd>Telescope buffers<CR>", opts("Buffers"))
 map("n", "<leader>fh", "<cmd>Telescope help_tags<CR>", opts("Help tags"))
+map("n", "<leader>fk", "<cmd>Telescope keymaps<CR>", opts("Find keymaps"))
+
+-- Help: the workflow cheatsheet (docs/cheatsheet.md of this repo, found through the resolved
+-- ~/.config/nvim symlink) in a read-only tab; :q closes it.
+map("n", "<leader>?", function()
+  local root = vim.fs.dirname(vim.fn.resolve(vim.fn.stdpath("config")))
+  local file = vim.fs.joinpath(root, "docs", "cheatsheet.md")
+  if vim.uv.fs_stat(file) then
+    vim.cmd("tab sview " .. vim.fn.fnameescape(file))
+  else
+    vim.notify("cheatsheet not found: " .. file, vim.log.levels.WARN)
+  end
+end, opts("Help: workflow cheatsheet"))
 
 -- Buffers
 map("n", "<Tab>", "<cmd>bnext<CR>", opts("Next buffer"))
